@@ -432,7 +432,9 @@ withTestNode net peers connect modify f =
                     maxPeerLife = 48 * 3600,
                     connect = connect,
                     logger = logger,
-                    permissions = mempty
+                    permissions = mempty,
+                    listen = [],
+                    maxInbound = 0
                   }
           withNode (modify cfg) $ \n ->
             f TestNode {node = n, events = sub, net = net}

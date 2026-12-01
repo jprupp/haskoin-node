@@ -28,6 +28,8 @@ module Haskoin.Node.Address
     NetGroup (..),
     netGroup,
     withConnection,
+    Listener,
+    listenOn,
     connectTimeout,
     peerHostAddress,
     seenAs,
@@ -37,8 +39,8 @@ where
 import Conduit (liftIO, yield)
 import Control.Applicative ((<|>))
 import Control.Arrow (second)
-import Control.Exception (IOException, bracketOnError, catch, finally)
-import Control.Monad (unless)
+import Control.Exception (IOException, bracket, bracketOnError, catch, finally, mask_)
+import Control.Monad (forever, unless, when)
 import Data.Bits (complement, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
@@ -53,10 +55,14 @@ import Haskoin (AddressNetwork (..), HostAddress, Network (..), inetHostAddress,
 import Haskoin.Node.Peer (Conduits (..), WithConnection)
 import Network.Socket
   ( AddrInfo (..),
-    Family (AF_UNIX, AF_UNSPEC),
+    Family (AF_INET, AF_INET6, AF_UNIX, AF_UNSPEC),
     NameInfoFlag (..),
     SockAddr (..),
+    Socket,
+    SocketOption (ReuseAddr),
     SocketType (Stream),
+    accept,
+    bind,
     close,
     connect,
     defaultProtocol,
@@ -64,6 +70,8 @@ import Network.Socket
     getNameInfo,
     hostAddress6ToTuple,
     hostAddressToTuple,
+    listen,
+    setSocketOption,
     socket,
     tupleToHostAddress6,
   )
@@ -249,14 +257,58 @@ withConnection sa f = case sa of
       timeout micros open >>= \case
         Nothing -> ioError (userError ("Connection to " <> show sa <> " timed out"))
         Just s ->
-          f Conduits {inboundConduit = source s, outboundConduit = sinkSocket s}
-            `finally` close s
+          f (socketConduits s) `finally` close s
     micros = floor (connectTimeout * 1000000)
+
+-- | A place where connections from other nodes arrive. It runs until it is
+-- cancelled, and gives its argument each connection, with the address it
+-- comes from. The connection is not read before the 'WithConnection' is run,
+-- and it closes when that run ends: whoever takes a connection must run it,
+-- with an action that does nothing if the connection is not wanted.
+--
+-- The node knows connections only as a pair of byte streams
+-- ('Haskoin.Node.Peer.Conduits'), so a listener can be anything that yields
+-- them: a socket ('listenOn'), a transport that wraps one, or a queue in a
+-- test.
+type Listener = (SockAddr -> WithConnection -> IO ()) -> IO ()
+
+-- | Accept connections on an address: a TCP address, or the path of a Unix
+-- socket, which must not exist yet. The socket is closed when the listener
+-- is cancelled; the file of a Unix socket stays, for its owner to remove.
+--
+-- A connection through a Unix socket has no address of its own, and is given
+-- the address of the listener.
+listenOn :: SockAddr -> Listener
+listenOn sa handler =
+  bracket open close $ \l -> forever $ do
+    -- No exception may come between the accept and the hand-over, or the
+    -- socket would never be closed.
+    mask_ $ do
+      (s, from) <- accept l
+      handler (named from) (\f -> f (socketConduits s) `finally` close s)
+  where
+    family = case sa of
+      SockAddrInet {} -> AF_INET
+      SockAddrInet6 {} -> AF_INET6
+      SockAddrUnix {} -> AF_UNIX
+    open = bracketOnError (socket family Stream defaultProtocol) close $ \l -> do
+      when (family /= AF_UNIX) $ setSocketOption l ReuseAddr 1
+      bind l sa
+      listen l 128
+      return l
+    named from = case from of
+      SockAddrUnix _ -> sa
+      _ -> from
+
+-- | The byte streams of a connected socket.
+socketConduits :: Socket -> Conduits
+socketConduits s = Conduits {inboundConduit = source, outboundConduit = sinkSocket s}
+  where
     -- Pieces of the size that the TCP client of streaming-commons reads.
     size = getReadBufferSize (clientSettingsTCP 0 "")
-    source s = do
+    source = do
       bs <- liftIO (recv s size)
-      unless (B.null bs) (yield bs >> source s)
+      unless (B.null bs) (yield bs >> source)
 
 -- | The address of a peer as the version message carries it: the zero
 -- address for a Unix socket, which has none, as Bitcoin Core sends when it

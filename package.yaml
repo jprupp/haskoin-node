@@ -1,9 +1,9 @@
 name: haskoin-node
-version: 2.8.0
+version: 2.9.0
 synopsis: P2P library for Bitcoin and Bitcoin Cash
 # A literal block, so that hpack keeps the line breaks in the cabal file.
 description: |
-  Connect to Bitcoin (BTC) and Bitcoin Cash (BCH) peers, keep them healthy, and
+  Connect to Bitcoin (BTC) and Bitcoin Cash (BCH) peers, accept theirs, keep them healthy, and
   sync block headers into a RocksDB database. Blocks and transactions can be
   downloaded from connected peers. See the README on GitHub at
   <https://github.com/jprupp/haskoin-node#readme>.
@@ -19,6 +19,7 @@ extra-doc-files:
   - README.md
   - CHANGELOG.md
   - docs/concurrency.md
+  - docs/full-peer.md
 extra-source-files:
   - test/regtest/Containerfile
   - test/regtest/install-nodes.sh
@@ -92,6 +93,8 @@ tests:
       - conduit
       - containers
       - data-default
+      - directory
+      - filepath
       - haskoin-core
       - haskoin-node
       - hspec >= 2.10

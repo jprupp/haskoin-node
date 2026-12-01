@@ -124,6 +124,8 @@ module Haskoin.Node
     Node (..),
     withNode,
     withConnection,
+    Listener,
+    listenOn,
 
     -- * Peers
     module Haskoin.Node.Peer,
@@ -155,13 +157,14 @@ where
 
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM (atomically)
-import Control.Monad (foldM)
+import Control.Monad (foldM, when)
+import Data.Bits ((.&.))
 import Data.Functor ((<&>))
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (ColumnFamily, DB)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
-import Haskoin.Node.Address (withConnection)
+import Haskoin.Node.Address (Listener, listenOn, withConnection)
 import Haskoin.Node.Block
 import Haskoin.Node.Chain
 import Haskoin.Node.Logger
@@ -223,7 +226,15 @@ data NodeConfig = NodeConfig
     -- kind of node, as a t'Grants'. Every message to a peer is judged by a model
     -- of its node first, which knows these permissions
     -- ("Haskoin.Node.Peer.Remote"). Peers that the node discovers grant none.
-    permissions :: !Grants
+    permissions :: !Grants,
+    -- | where to accept connections from other nodes, each made with
+    -- 'listenOn' or any other t'Listener'; none, and the node accepts no
+    -- connection
+    listen :: ![Listener],
+    -- | the most peers that may be connected to this node at a time, next
+    -- to the 'maxPeers' that it connects to; see "Haskoin.Node.Eviction"
+    -- for what happens when they are all taken
+    maxInbound :: !Int
   }
 
 -- | A running node, as given by 'withNode'. Use its fields to query and
@@ -327,7 +338,11 @@ peerEvents ch mgr input output = go R.newRouter
       foldM perform router' actions
     perform router = \case
       R.Announce p -> do
-        chainPeerConnected ch p
+        -- The chain asks its peers for headers. A peer that connected to
+        -- this node may be a wallet with no headers to give: only one that
+        -- says it serves the chain is told to the chain.
+        serves <- maybe False servesChain <$> getOnlinePeer mgr p
+        when serves $ chainPeerConnected ch p
         atomically (forward (PeerConnected p))
         return router
       R.Retire p -> do
@@ -383,6 +398,7 @@ peerEvents ch mgr input output = go R.newRouter
         Just o -> o.online
         _ -> False
     isBlock iv = iv.invType `elem` [InvBlock, InvWitnessBlock]
+    servesChain o = not o.inbound || maybe False ((/= 0) . (.&. nodeNetwork) . (.services)) o.version
     handshake = \case
       MVersion _ -> True
       MVerAck -> True
@@ -431,5 +447,7 @@ withNode cfg action =
           logger = withSource "PeerMgr" cfg.logger,
           lookupBlock = chainGetBlock chain,
           bestBlock = chainGetBest chain,
-          permissions = cfg.permissions
+          permissions = cfg.permissions,
+          listen = cfg.listen,
+          maxInbound = cfg.maxInbound
         }

@@ -27,6 +27,8 @@ module Regtest.Podman
     cli,
     hostAddress,
     nodeAddress,
+    inboundAddress,
+    inboundListener,
     mine,
     mineTo,
     mineAddress,
@@ -35,10 +37,16 @@ module Regtest.Podman
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (unless, void)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (finally)
+import Control.Monad (forever, unless, void)
 import Data.ByteString qualified as B
 import Data.Char (isHexDigit)
 import Haskoin (Network, bchRegTest, btcRegTest)
+import Haskoin.Node (Listener, withConnection)
+import Network.Socket (SockAddr (SockAddrUnix))
+import System.Directory (doesPathExist)
+import System.FilePath (takeDirectory, (</>))
 import System.Exit (ExitCode (..))
 import Test.Podman
   ( Address (..),
@@ -49,11 +57,13 @@ import Test.Podman
     Pod,
     PodSpec (..),
     address,
+    bridgeImage,
     container,
     containerName,
     execWithin,
     pod,
     podmanUsable,
+    socketFolder,
     withPod,
   )
 import Test.Podman.Command (podmanStatus)
@@ -124,7 +134,68 @@ withContainer impl f = do
           { memory = Just "2g",
             endpoints = [Bridged ("p2p" <> show i) (p2pPort i) | i <- [0 .. maxNodes - 1]]
           }
-  withPod (pod "regtest" [spec]) {ready = []} $ \p -> f Container {pod = p, impl}
+  withPod (pod "regtest" [spec, relay]) {ready = []} $ \p -> f Container {pod = p, impl}
+  where
+    -- The way from a node of the pod to a listener of the test: see
+    -- 'inboundListener'.
+    relay =
+      (container "relay" bridgeImage)
+        { memory = Just "64m",
+          entrypoint = Just "sh",
+          command = ["-c", concatMap rendezvous [0 .. maxInbound - 1] <> "while :; do sleep 3600; done"]
+        }
+    rendezvous k =
+      "while :; do socat TCP-LISTEN:"
+        <> show (inboundPort k)
+        <> ",reuseaddr,bind=127.0.0.1 UNIX-LISTEN:"
+        <> inboundSocket socketFolder k
+        <> ",mode=777,unlink-early; done & "
+
+-- | The port of the pod that leads to listener number @k@ of the test.
+inboundPort :: Int -> Int
+inboundPort k = 28444 + k
+
+-- | The socket of the rendezvous number @k@, in a folder.
+inboundSocket :: FilePath -> Int -> FilePath
+inboundSocket dir k = dir </> ("in" <> show k <> ".sock")
+
+-- | How many listeners a test may have.
+maxInbound :: Int
+maxInbound = 2
+
+-- | The address, for the nodes of the pod, of listener number @k@ of the
+-- test: what to give @addnode@.
+inboundAddress :: Int -> String
+inboundAddress k = "127.0.0.1:" <> show (inboundPort k)
+
+-- | A listener for the node under test that a node of the pod can connect
+-- to, at 'inboundAddress'.
+--
+-- The pod has no network, and a container may not connect to a socket of a
+-- process of the host: SELinux refuses it. So the two meet in the pod. A
+-- relay there waits for the node on a TCP port, and only then makes a Unix
+-- socket in the folder of the pod, which the host may connect to; it joins
+-- the two connections and starts again when they end. This listener waits
+-- for the socket to appear, connects to it, and hands the connection over as
+-- one that it accepted. It takes one connection at a time.
+inboundListener :: Container -> Int -> IO Listener
+inboundListener c k = do
+  dir <- case address c.pod "p2p0" of
+    UnixSocket path -> return (takeDirectory path)
+    a -> fail ("The peer-to-peer endpoint of node 0 is not a socket: " <> show a)
+  let path = inboundSocket dir k
+      sa = SockAddrUnix path
+      waitFor present = do
+        there <- doesPathExist path
+        unless (there == present) (threadDelay 20000 >> waitFor present)
+  return $ \handler -> forever $ do
+    waitFor True
+    done <- newEmptyMVar
+    handler sa (\f -> withConnection sa f `finally` putMVar done ())
+    takeMVar done
+    -- the relay removes the socket when the connection ends
+    waitFor False
+
 
 dataDir :: Int -> FilePath
 dataDir i = "/data/node" <> show i

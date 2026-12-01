@@ -87,6 +87,42 @@ regtests :: Spec
 regtests = forM_ [BitcoinCore, BitcoinCashNode] $ \impl -> do
   describe (implName impl) (chainTests impl)
   describe (implName impl <> ", one peer") (peerTests impl)
+  describe (implName impl <> ", connecting to this node") (listenTests impl)
+
+-- | The node under test with a listener that the nodes of the pod can
+-- connect to, and no peer of its own.
+withListeningNode :: Container -> (TestNode -> IO a) -> IO a
+withListeningNode c f = do
+  listener <- inboundListener c 0
+  let listening cfg = cfg {NC.listen = [listener], NC.maxInbound = 8}
+  withTestNode (implNet c.impl) [] withConnection (listening . setTimeout 600) f
+
+-- | The peers of node number @i@, as its @getpeerinfo@ prints them.
+peerInfo :: Container -> Int -> IO String
+peerInfo c i = cli c i ["getpeerinfo"]
+
+-- | What the node under test does for the nodes that connect to it.
+listenTests :: Impl -> Spec
+listenTests impl = do
+  it "completes the handshake with a node that connects to it" $ withMinedNode impl 1 $ \c ->
+    withListeningNode c $ \t -> do
+      void $ cli c 0 ["addnode", inboundAddress 0, "onetry"]
+      p <- waitForPeer t
+      Just o <- getOnlinePeer t.node.peerMgr p
+      o.inbound `shouldBe` True
+      Just v <- return o.version
+      let VarString ua = v.userAgent
+          expected = case impl of
+            BitcoinCore -> "Satoshi"
+            BitcoinCashNode -> "Bitcoin Cash Node"
+      show ua `shouldSatisfy` (expected `isInfixOf`)
+      -- the node took the version of this one, and keeps the connection
+      info <- peerInfo c 0
+      info `shouldSatisfy` ("haskoin" `isInfixOf`)
+      pingPeer 10 p `shouldReturn` True
+      threadDelay 3000000
+      info' <- peerInfo c 0
+      info' `shouldSatisfy` ("haskoin" `isInfixOf`)
 
 -- | How the node under test follows the chain of the nodes.
 chainTests :: Impl -> Spec

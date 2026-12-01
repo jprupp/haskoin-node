@@ -89,6 +89,9 @@ data DisconnectReason
     NoPong
   | -- | the peer has been connected for the maximum time; connections rotate
     TooOld
+  | -- | the peer made room for a new inbound peer
+    -- ("Haskoin.Node.Eviction")
+    Evicted
   deriving stock (Eq, Show)
 
 -- | State of a connection.
@@ -130,6 +133,8 @@ data PeerInput
     GotPong !UTCTime !Word64
   | -- | the clock ticked; holds the time, and a nonce for a ping if one is due
     Tick !UTCTime !Word64
+  | -- | the peer was chosen to make room for a new one, at the given time
+    Evict !UTCTime
   deriving stock (Eq, Show)
 
 -- | What the peer manager must do after a transition.
@@ -176,6 +181,7 @@ stepPeer limits input st =
     (Disconnecting _ _, _) -> (st, [])
     (_, Heard t) -> (st {lastHeard = t}, [])
     (_, Refused t e) -> disconnect t (Rejected e)
+    (_, Evict t) -> disconnect t Evicted
     (Handshaking h, GotHandshake t e) -> handshake t h e
     (Online _ _, GotHandshake t (GotVersion _)) -> disconnect t (Rejected DuplicateVersion)
     (Online _ _, GotHandshake t GotVerAck) -> disconnect t (Rejected DuplicateVerAck)

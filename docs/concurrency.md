@@ -31,6 +31,7 @@ Time and randomness are inputs of the transitions, never read inside them.
 | Housekeeping | `withHousekeeping`, one per connection | nothing: sends `CheckPeer` ticks |
 | Peer manager | `Haskoin.Node.PeerMgr.peerManager` | the list of connections and their `PeerState`, the address book |
 | Connect loop | `withConnectLoop` | nothing: sends `Connect` |
+| Listeners | `withListeners`, one per `Listener` of the configuration | the listening socket: sends `Accepted` |
 | Chain | `Haskoin.Node.Chain` | the header database, `ChainState` |
 | Router | `Haskoin.Node.peerEvents` | its `Router`: the order of each peer's events |
 | Chain events | `Haskoin.Node.chainEvents` | nothing: forwards |
@@ -116,6 +117,16 @@ disconnect, abort. Other threads read the list (`getPeers`,
 A connection is `Handshaking`, `Online` or `Disconnecting`. Ticks come from
 the housekeeping thread of each connection, every quarter to half of the
 timeout.
+
+A listener decides nothing. It sends each connection it accepts to the peer
+manager as `Accepted`, with the action that runs the connection and closes
+it. The peer manager counts the inbound peers and picks the peer to evict
+(`Haskoin.Node.Eviction.admitInbound`, a pure function of the list it owns)
+in its own thread, so two connections accepted at once cannot both take the
+last slot, and the peer chosen for eviction is marked `Disconnecting` before
+the next one is looked at. A connection that is turned away is run with an
+action that does nothing, in a thread of its own, which closes it: every
+accepted connection is run exactly once.
 
 **Audit: a disconnection could last forever.** `Disconnecting` ignored every
 input, the clock too. If the process never stopped, the slot, the network

@@ -23,7 +23,7 @@
 --   haskoin-core, such as 'connectBlocks' and 'getAncestor', run in any monad
 --   with a 'BlockHeaders' instance. 'runHeaders' runs them against the
 --   database, so validation and storage are not reimplemented here. The monad
---   that carries the database is a 'ReaderT', and it stays inside this
+--   that carries the database is a @ReaderT@, and it stays inside this
 --   module: everything else calls 'runHeaders' and works in plain 'IO'.
 --
 -- * __Separate from syncing.__ This module only knows how headers are laid
@@ -102,7 +102,7 @@ runHeaders c action = case action of HeadersIO r -> runReaderT r c
 
 -- | The monad of 'runHeaders': a reader of the database over 'IO'. It is a
 -- type of its own because haskoin-core 4 lifts 'BlockHeaders' through every
--- 'ReaderT', so that an instance for @ReaderT ChainDB IO@ would overlap it.
+-- @ReaderT@, so that an instance for @ReaderT ChainDB IO@ would overlap it.
 newtype HeadersIO a = HeadersIO (ReaderT ChainDB IO a)
   deriving newtype (Functor, Applicative, Monad)
 

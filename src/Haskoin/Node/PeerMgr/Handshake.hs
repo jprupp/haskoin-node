@@ -38,6 +38,7 @@ module Haskoin.Node.PeerMgr.Handshake
     isEstablished,
     hasVerAck,
     checkVersion,
+    checkInboundVersion,
   )
 where
 
@@ -145,5 +146,15 @@ checkVersion :: Network -> [Word64] -> Version -> Either HandshakeError Version
 checkVersion net nonces v
   | v.services .&. nodeNetwork == 0 = Left NotFullNode
   | net.segWit && v.services .&. nodeWitness == 0 = Left NotWitnessNode
+  | v.nonce `elem` nonces = Left ConnectedToSelf
+  | otherwise = Right v
+
+-- | Whether to accept the version of a peer that connected to this node:
+-- only a connection of the node to itself is refused, by the nonce. Such a
+-- peer is not asked for any service, as the reference nodes ask none of the
+-- peers that come to them: a wallet or a node that is still syncing may
+-- serve nothing and still be served.
+checkInboundVersion :: [Word64] -> Version -> Either HandshakeError Version
+checkInboundVersion nonces v
   | v.nonce `elem` nonces = Left ConnectedToSelf
   | otherwise = Right v

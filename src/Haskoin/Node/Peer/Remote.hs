@@ -100,6 +100,7 @@ module Haskoin.Node.Peer.Remote
     Remote (..),
     Model,
     newRemote,
+    newRemoteOf,
     modelSetup,
     modelConnection,
     learnVersion,
@@ -206,19 +207,32 @@ grantsFor m g = case m of
 -- connection, so it is an inbound peer of the node.
 newRemote ::
   Network ->
-  -- | the permissions that the node grants this node, as configured
   Grants ->
-  -- | the address network of the connection, as the node sees it
   AddressNetwork ->
-  -- | whether the node sees this node at a local address, as over a Unix
-  -- socket or the loopback interface
   Bool ->
-  -- | the time the connection opened
   P.Micros ->
-  -- | a seed for the randomness of the machine
   Word64 ->
   Remote
-newRemote net perms addrNet local opened seed =
+newRemote = newRemoteOf True
+
+-- | 'newRemote' for either side of a connection: the flag is whether this
+-- node opened it. The remote node sees a connection that this node opened
+-- as an inbound one, and one that it opened itself as one of its outbound
+-- connections, which it started by sending its version. Which kind of
+-- outbound connection it is, only the remote node knows: the model takes it
+-- for a manual one (@-addnode@), the kind that asks nothing of the services
+-- of this node. A node that chose this one by itself, and wants services
+-- that this node does not offer, closes the connection on its own.
+newRemoteOf ::
+  Bool ->
+  Network ->
+  Grants ->
+  AddressNetwork ->
+  Bool ->
+  P.Micros ->
+  Word64 ->
+  Remote
+newRemoteOf weOpened net perms addrNet local opened seed =
   case P.machine net of
     P.SomeMachine m -> Remote (newModel m)
   where
@@ -236,7 +250,7 @@ newRemote net perms addrNet local opened seed =
     setupFor :: P.Machine n -> P.Permissions n -> P.Setup n
     setupFor _ ps =
       P.Setup
-        { connectionType = P.Inbound,
+        { connectionType = if weOpened then P.Inbound else P.Manual,
           permissions = ps,
           peerNetwork = addrNet,
           peerIsLocal = local,

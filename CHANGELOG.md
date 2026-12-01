@@ -4,6 +4,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## [2.9.0] - Unreleased
+
+The node starts to act as a full peer of the network: it accepts connections.
+`NodeConfig` and `PeerMgrConfig` have two more fields, so a program that
+builds either has to set them; `listen = []` and `maxInbound = 0` give the
+node of 2.8.0. [docs/full-peer.md](docs/full-peer.md) says what the node does
+on the network and what it does not.
+
+### Added
+- **Inbound connections.** `listen` of `NodeConfig` holds a `Listener` for
+  each place where the node accepts connections, and `listenOn` makes one
+  from a TCP address or the path of a Unix socket. A listener is a function
+  that hands over byte streams, so a transport that wraps a socket is one
+  too. A peer that connects is sent nothing before its version; then the
+  version of the node and its verack, as the reference nodes do. It is asked
+  for no service, its `OnlinePeer` has `inbound` set, it is not rotated after
+  `maxPeerLife`, its address does not enter the address book, and the header
+  sync uses it only if its version says it serves the chain.
+- **Inbound slots and eviction** (`Haskoin.Node.Eviction`). `maxInbound` is
+  the number of inbound peers; the `maxPeers` that the node connects to are
+  counted apart. `connectionLimits` ports the split of `-maxconnections` of
+  the reference nodes. When the slots are full, `admitInbound` decides as
+  `CConnman::CreateNodeFromAcceptedSocket` does, and `selectNodeToEvict`
+  picks the peer that makes room: a port of `SelectNodeToEvict` and
+  `ProtectEvictionCandidatesByRatio` of Bitcoin Core 32.1
+  (`src/node/eviction.cpp`) on the Bitcoin networks, and of the selection of
+  `CConnman::AttemptToEvictConnection` of Bitcoin Cash Node 29.2.0 on the
+  Bitcoin Cash networks. The tests of Bitcoin Core
+  (`net_peer_eviction_tests.cpp`) run against it, all of them.
+- `Evicted`, a `DisconnectReason`; `Evict`, a `PeerInput`;
+  `checkInboundVersion`; `newRemoteOf`, the model of a node for either side
+  of a connection.
+- The regtest tests have Bitcoin Core and Bitcoin Cash Node connect to the
+  node under test, through a relay in their pod.
+
+### Changed
+- `maxPeers`, the network groups in use and the slots kept for configured
+  peers count only the connections that the node opened.
+
 ## [2.8.0] - Unreleased
 
 Needs haskoin-core 4, and GHC 9.10 or later with it. The protocol machines

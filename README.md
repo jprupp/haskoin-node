@@ -112,6 +112,7 @@ a full node.
 | Header sync     | Headers downloaded from one peer at a time, with a deadline per turn, connected to the chain with the most work, stored in RocksDB; new blocks followed whether peers announce them with headers or inventory, announcing peers asked at once, and peers polled after a quiet period |
 | Events          | Best header changes, sync completion, peer connections and every message received              |
 | Data requests   | Fetch blocks and transactions from a peer, with a timeout; every block checked against its header's Merkle root and witness commitment |
+| Inbound peers   | Listeners on TCP addresses or Unix sockets, a number of inbound slots, and when they are full the eviction of Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0 to make room; the handshake as the side that listens |
 | Protocol model  | Every outgoing message judged by a model of the node at the other end (Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0, from haskoin-core): what the node would punish is not sent, and a request it would drop fails at once |
 | Protection      | Strict parsing, per-command size limits, linear-time reads, back-pressure, bounded address pool, explicit handshake states, connect timeout |
 
@@ -119,7 +120,10 @@ a full node.
 
 - No block or transaction validation, and no mempool. Haskoin Store does this
   on top of the events.
-- No inbound connections: the node only connects out.
+- Nothing is served yet to the peers that connect to the node: it completes
+  the handshake with them and answers their pings, and that is all.
+  [docs/full-peer.md](docs/full-peer.md) says what the node does on the
+  network and what it still does not.
 - No compact blocks, Bloom filters (BIP-37) or compact block filters (BIP-157).
 
 ## Installation
@@ -182,7 +186,7 @@ add it and its dependencies to `stack.yaml`:
 
 ```yaml
 extra-deps:
-  - haskoin-node-2.8.0
+  - haskoin-node-2.9.0
   - haskoin-core-4.0.0
   - secp256k1-haskell-3.0.0
   - base16-2.0
@@ -252,7 +256,9 @@ main =
                     maxPeerLife = 48 * 3600,
                     connect = withConnection,
                     logger = logger,
-                    permissions = mempty
+                    permissions = mempty,
+                    listen = [],
+                    maxInbound = 0
                   }
           withNode cfg $ \_node -> forever $
             receive events >>= \case
@@ -609,6 +615,39 @@ own `push` function to log elsewhere.
 
 An alert on errors is then an alert about the node, not about the network.
 
+### Accepting connections
+
+```haskell
+import Network.Socket (SockAddr (..), tupleToHostAddress)
+
+cfg
+  { listen = [listenOn (SockAddrInet 8333 (tupleToHostAddress (0, 0, 0, 0)))],
+    maxInbound = (connectionLimits 125).inboundSlots
+  }
+```
+
+Each `Listener` of `listen` hands the node the connections it accepts.
+`listenOn` makes one from a TCP address or from the path of a Unix socket; a
+listener is only a function, so a transport that wraps a socket, or a queue of
+scripted connections in a test, is one too. With no listener the node accepts
+nothing, as before.
+
+A peer that connects is not sent anything before its version arrives; then it
+gets the version of the node and its verack. It is not asked for any service,
+and its `OnlinePeer` has `inbound` set. Such a peer may be a wallet that
+serves nothing: its version says what it offers, and the header sync only
+uses it if it says it serves the chain.
+
+`maxInbound` is the number of inbound slots, next to the `maxPeers` that the
+node connects to. `connectionLimits` (`Haskoin.Node.Eviction`) gives the
+number that the reference nodes have for a `-maxconnections`: 114 of the
+default 125. When the slots are full, a new peer takes the place of the one
+that `selectNodeToEvict` picks, which is the selection of the reference node
+of the network, ported with its tests: peers are protected for their network
+group, their ping time, their uptime and the network they come through, and
+the peer to go is the youngest of the network group with the most peers. When
+every peer is protected the newcomer is turned away.
+
 ## Configuration
 
 | Field         | Meaning                                                                   |
@@ -625,6 +664,8 @@ An alert on errors is then an alert about the node, not about the network.
 | `maxPeerLife` | Seconds after which a peer is dropped, so that connections rotate. Not the peers of `peers`: a configured peer is kept |
 | `connect`     | How to open a connection; usually `withConnection`                        |
 | `logger`      | Where to log; see `withLogger`                                            |
+| `listen`      | Where to accept connections from other nodes: a `Listener` for each address, as `listenOn` makes; none, and the node accepts no connection |
+| `maxInbound`  | Inbound slots, next to `maxPeers`; when they are full a new peer evicts one or is turned away; see [Accepting connections](#accepting-connections) |
 | `permissions` | Permissions that the nodes of `peers` grant this node with `-whitelist` or `-whitebind`, for each node, such as `grants (Set.singleton PermMempool)`; see [What a peer allows](#what-a-peer-allows) |
 
 ## Module overview
@@ -633,7 +674,7 @@ An alert on errors is then an alert about the node, not about the network.
 
 | Part           | Contents                                                                    |
 | -------------- | --------------------------------------------------------------------------- |
-| Node           | `NodeConfig`, `NodeEvent`, `Node`, `withNode`, `withConnection`              |
+| Node           | `NodeConfig`, `NodeEvent`, `Node`, `withNode`, `withConnection`, `Listener`, `listenOn` |
 | Peers          | `Peer`, `PeerEvent`, `PeerException`, `sendMessage`, `judgeMessage`, `getBlocks`, `getTxs`, `getData`, `pingPeer`, `killPeer`, `newOwner`, `reservePeer`, `releasePeer`, `newPeer` |
 | Models of peers | `Judgement`, `Punishment`, `judgementText`, `expectsReject`, `Grants`, `grants`, `grantsFor`, `Permission`, `Permissions` |
 | Blocks         | `blockMutation`, `BlockMutation`, `witnessCheck`, `WitnessCheck`, `segWitHeight` |
@@ -661,7 +702,8 @@ Every module is exposed and can be imported on its own:
 | `Haskoin.Node.Chain`             | Keeps the header chain in sync                              |
 | `Haskoin.Node.Chain.Sync`        | State machine that decides which peer to ask for headers, and when the chain is synced |
 | `Haskoin.Node.Chain.Database`    | Storage of headers in RocksDB                               |
-| `Haskoin.Node.Address`           | Parsing peer addresses, network groups and opening connections |
+| `Haskoin.Node.Address`           | Parsing peer addresses, network groups, opening and accepting connections |
+| `Haskoin.Node.Eviction`          | The inbound slots of a node, and which inbound peer makes room when they are full |
 | `Haskoin.Node.Logger`            | Logging                                                     |
 
 ## Security notes
@@ -683,8 +725,18 @@ Every module is exposed and can be imported on its own:
   does not know the parent of a block, its witness data is not checked.
 - Messages from a peer that has not completed the handshake are not acted on
   or published, except the handshake messages.
-- On Bitcoin, a peer must offer witness data (`NODE_WITNESS`) as well as the
-  full chain, as Bitcoin Core requires of its outbound peers.
+- On Bitcoin, a peer that the node connects to must offer witness data
+  (`NODE_WITNESS`) as well as the full chain, as Bitcoin Core requires of its
+  outbound peers. A peer that connects to the node is asked for no service.
+- Inbound peers are bounded by `maxInbound`. When the slots are full, the peer
+  that makes room is chosen as the reference node of the network chooses it
+  (`Haskoin.Node.Eviction`), so that an attacker who fills the slots cannot
+  push out the peers that are hard to imitate. The node keeps no list of
+  banned or discouraged addresses for inbound peers yet, and does not yet
+  know when a peer last sent a block or a transaction: those two protections
+  of the selection treat every peer alike.
+- A connection of the node to its own listener is closed on both ends: the
+  version that arrives carries a nonce of the node.
 - A peer that sends a second version or verack, or does not complete the
   handshake within `timeout` seconds even while sending other messages, is
   disconnected.
