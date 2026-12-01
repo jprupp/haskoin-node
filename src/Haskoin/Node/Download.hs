@@ -110,8 +110,8 @@ import Data.Serialize (encode)
 import Data.String.Conversions (cs)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64)
-import Haskoin hiding (GetBlockTxn (..), NotFound (..))
-import Haskoin qualified as H (GetBlockTxn (..), NotFound (..))
+import Haskoin hiding (CompactVerdict (..), GetBlockTxn (..), NotFound (..))
+import Haskoin qualified as H (CompactVerdict (..), GetBlockTxn (..), NotFound (..))
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node (Node (..), NodeEvent (..))
 import Haskoin.Node.Application
@@ -569,10 +569,10 @@ runLoop cfg app cmds stats storeQ validateQ parked = start
     isBlockInv t = t == InvBlock || t == InvWitnessBlock
     -- a whole block from a compact block is parked like any other
     fromVerdict h = \case
-      P.CompactInvalid -> return CompactInvalid
-      P.CompactFailed -> return CompactFailed
-      P.CompactMissing ixs -> return (CompactMissing ixs)
-      P.CompactComplete b -> do
+      H.CompactInvalid -> return CompactInvalid
+      H.CompactFailed -> return CompactFailed
+      H.CompactMissing ixs -> return (CompactMissing ixs)
+      H.CompactComplete b -> do
         now <- clock
         let size = B.length (encode b)
         atomically (modifyTVar' parked (Map.insert h (now, size, b)))

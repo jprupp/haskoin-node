@@ -46,7 +46,6 @@ import Haskoin
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Application
 import Haskoin.Node.Block (WitnessCheck (..), blockMutation, decodeBlock)
-import Haskoin.Node.Compact qualified as Compact
 
 
 -- | The blocks and the mempool of the application.
@@ -194,15 +193,15 @@ memoryApplication m = ApplicationFor (const application)
               (_, bytes) <- Map.lookup h s.stored
               blk <- decodeBlock m.net bytes
               -- the nonce only has to differ from block to block
-              Just (Compact.compactBlock kind (fromIntegral blk.header.nonce) blk),
+              Just (compactBlock kind (fromIntegral blk.header.nonce) blk),
           reconstruct = \cb -> do
             s <- readTVarIO m.state
-            return (Compact.rebuild kind (Map.elems s.pool) cb),
+            return (rebuild kind (Map.elems s.pool) cb),
           complete = \cb sent -> do
             s <- readTVarIO m.state
-            return (Compact.fill kind (Map.elems s.pool) cb sent)
+            return (fill kind (Map.elems s.pool) cb sent)
         }
-    kind = Compact.shortIdKind m.net
+    kind = shortIdKind m.net
     find h s = case Map.lookup h s.pool of
       Just tx -> Just tx
       Nothing -> Map.lookup h s.wide >>= (`Map.lookup` s.pool)

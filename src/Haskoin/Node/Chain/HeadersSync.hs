@@ -111,7 +111,7 @@ import Haskoin
     headerHash,
     headerWork,
   )
-import Haskoin.Node.Compact (sipHash24)
+import Haskoin (sipHash24)
 
 -- | What the memory of a low-work sync costs, for a network: @HeadersSyncParams@
 -- of @src\/kernel\/chainparams.h@.
