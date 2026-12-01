@@ -110,10 +110,11 @@ memory behind it:
   The machine asks for the headers again when a chain shows too little work,
   but the two passes of Bitcoin Core (`headerssync.cpp`) are not ported, and
   the node does not use them on the connections it opens.
-- **No block download of its own.** The node fetches a block when the
-  application asks a peer for it, or when a peer that connected announces
-  one at the tip. There is no scheduler that downloads the chain from many
-  peers.
+- **Block download uses only the connections the node opened.**
+  `Haskoin.Node.Download` downloads the chain from many peers at once, in
+  bulk or at the tip ([block-download.md](block-download.md)), but only
+  from the peers of the peer manager: the blocks of a peer that connected
+  are taken by the protocol machine of its connection.
 - **No addresses are given.** A `getaddr` gets an empty answer: the address
   book does not say yet which addresses are fit to pass on. The place where
   it will is one function (`addresses` of the `Backend`).

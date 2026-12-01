@@ -15,6 +15,20 @@ and `application = noApplication net` give the node of 2.8.0.
 network and what it does not.
 
 ### Added
+- **Block download** (`Haskoin.Node.Download`, `Haskoin.Node.Download.Machine`).
+  The blocks of the best header chain are fetched from every peer that the
+  node connected to, by a pure state machine. Tip mode ports the block
+  download of Bitcoin Core 32.1 and Bitcoin Cash Node 29.2.0: the window of
+  1024 blocks, 16 in flight per peer, the stalling and download timeouts,
+  the choice of peers, direct fetch and compact blocks from three
+  high-bandwidth peers, in-order hand-over to `acceptBlock`. Bulk mode hands
+  every block over as it arrives, with its height, to a `store` function,
+  in any order; it widens the window, sizes each peer's requests by its
+  throughput and latency (16 at first, 2 to 128), keeps what is promised
+  under a memory budget, sheds a peer that goes quiet within seconds, and
+  takes a block off a peer that says `notfound`. Blocks that the
+  application has are never asked for, so a restart resumes.
+  [docs/block-download.md](docs/block-download.md) has the details.
 - **Inbound connections.** `listen` of `NodeConfig` holds a `Listener` for
   each place where the node accepts connections, and `listenOn` makes one
   from a TCP address or the path of a Unix socket. A listener is a function

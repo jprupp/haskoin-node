@@ -1,0 +1,212 @@
+-- | The block downloader against three real nodes of each implementation
+-- in Podman: a regtest chain of 2000 blocks, empty and full, downloaded in
+-- bulk mode from all three at once into memory, in any order, while one
+-- node is stopped and another frozen; every block compared with the bytes
+-- of the node; then tip mode, following new blocks, compact blocks among
+-- them. The download is also timed with one, two and three peers. The
+-- tests are skipped as those of "Haskoin.Node.RegtestSpec" are.
+module Haskoin.Node.Download.RegtestSpec (spec) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM
+import Control.Monad (forM_, replicateM_, void, when)
+import Data.ByteString qualified as B
+import Data.ByteString.Char8 qualified as C8
+import Data.Char (isHexDigit, isSpace)
+import Data.List (intercalate)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, isJust)
+import Data.Serialize (encode)
+import Data.String (fromString)
+import Data.Text qualified as T
+import Data.Time.Clock (diffUTCTime, getCurrentTime)
+import Haskoin
+import Haskoin.Node
+import Haskoin.Node qualified as NC (NodeConfig (..))
+import Haskoin.Node.Application.Memory
+import Haskoin.Node.Download
+import Haskoin.Node.Test
+import NQE (withPublisher, withSubscription)
+import Regtest.Podman
+import System.Environment (lookupEnv)
+import System.IO (hFlush, stdout)
+import Test.Hspec
+
+spec :: Spec
+spec = do
+  skip <- runIO (isJust <$> lookupEnv "HASKOIN_NODE_SKIP_REGTEST")
+  usable <- if skip then return (Left "HASKOIN_NODE_SKIP_REGTEST set") else runIO podmanUsable
+  case usable of
+    Left why -> describe "Regtest download" $ it "runs the nodes in Podman" $ pendingWith why
+    Right () -> forM_ [BitcoinCore, BitcoinCashNode] $ \impl ->
+      describe ("Download from " <> implName impl) (downloadTests impl)
+
+-- | The height of the chain that the tests mine.
+chainLength :: Int
+chainLength = 2000
+
+-- | Node 0 with a chain of 'chainLength' blocks, twenty of them full of
+-- transactions, and nodes 1 and 2 synced to it.
+withChainOfThree :: Impl -> (Container -> IO a) -> IO a
+withChainOfThree impl f =
+  withContainer impl $ \c -> do
+    startNode c 0 []
+    let wallet args = cli c 0 ("-rpcwallet=w" : args)
+        net = implNet impl
+    void $ cli c 0 ["createwallet", "w"]
+    addr <- trim <$> wallet ["getnewaddress"]
+    void $ mineTo c 0 200 addr
+    -- twenty full blocks: five transactions of 300 outputs each
+    forM_ [1 .. 20 :: Int] $ \k -> do
+      forM_ [1 .. 5 :: Int] $ \j -> void $ wallet ["sendmany", "", outputs net (k * 10 + j) 300]
+      void $ mine c 0 1
+      void $ mine c 0 (k `mod` 7)
+    height <- read . trim <$> cli c 0 ["getblockcount"]
+    void $ mine c 0 (chainLength - height)
+    forM_ [1, 2] $ \i -> startNode c i ["-addnode=" <> nodeAddress c 0]
+    tip <- trim <$> cli c 0 ["getbestblockhash"]
+    forM_ [1, 2] $ \i -> waitUntil 180 ("node " <> show i <> " to sync") ((== tip) . trim <$> cli c i ["getbestblockhash"])
+    f c
+
+-- | Outputs of 1000 satoshis to so many addresses, as @sendmany@ takes them.
+outputs :: Network -> Int -> Int -> String
+outputs net k n =
+  "{" <> intercalate "," [show (addressOf i) <> ":0.00001" | i <- [1 .. n]] <> "}"
+  where
+    addressOf i = maybe "" T.unpack (addrToText net (PubKeyAddress (ripemd160 (C8.pack (show (k, i))))))
+
+trim :: String -> String
+trim = filter (not . isSpace)
+
+waitUntil :: Double -> String -> IO Bool -> IO ()
+waitUntil = eventually
+
+-- | The bytes of every block of node 0 from height 1 to @n@, read in one
+-- command in the container.
+blocksOfNode :: Container -> Int -> IO [B.ByteString]
+blocksOfNode c n = map hexBytes . lines <$> shell c script
+  where
+    call = cliCommand 0
+    script =
+      "for h in $(seq 1 "
+        <> show n
+        <> "); do "
+        <> call
+        <> " getblock $("
+        <> call
+        <> " getblockhash $h) 0; done"
+    hexBytes = fromMaybe B.empty . decodeHex . T.pack . filter isHexDigit
+
+downloadTests :: Impl -> Spec
+downloadTests impl = do
+  let net = implNet impl
+  it "downloads from three nodes at once, survives one stopped and one frozen, then follows the tip" $
+    withChainOfThree impl $ \c -> do
+      addrs <- mapM (hostAddress c) [0, 1, 2]
+      stored <- newTVarIO Map.empty
+      twice <- newTVarIO (0 :: Int)
+      let keep ht b = do
+            -- slow enough that the nodes can be stopped during the download
+            threadDelay 3000
+            atomically $ do
+              m <- readTVar stored
+              when (Map.member ht m) (modifyTVar' twice (+ 1))
+              writeTVar stored (Map.insert ht (encode b) m)
+      mem <- newMemory net
+      withDownloadNode net addrs (memoryApplication mem) keep Bulk $ \t dl -> do
+        let count = Map.size <$> readTVarIO stored
+        waitUntil 120 "a third of the blocks" ((>= chainLength `div` 3) <$> count)
+        stopNode c 1
+        waitUntil 120 "two thirds of the blocks" ((>= 2 * chainLength `div` 3) <$> count)
+        freezeNode c 2
+        waitUntil 300 "every block" ((>= chainLength) <$> count)
+        thawNode c 2
+        readTVarIO twice `shouldReturn` 0
+        blocks <- readTVarIO stored
+        theirs <- blocksOfNode c chainLength
+        let ours = [Map.findWithDefault B.empty (fromIntegral h) blocks | h <- [1 .. chainLength]]
+            differ = length (filter not (zipWith (==) ours theirs))
+        (length theirs, differ) `shouldBe` (chainLength, 0)
+        st <- downloadStats dl
+        report impl ("bulk with a node stopped and one frozen: drops " <> show st.dropped)
+        -- the application builds its chain from what it stored, then
+        -- follows the tip
+        forM_ ours $ \bytes -> case decodeBlock net bytes of
+          Just b -> void (memoryAddBlock mem b)
+          Nothing -> expectationFailure "a block that does not decode"
+        memoryHeight mem `shouldReturn` fromIntegral chainLength
+        setMode dl Tip
+        handedBefore <- (.handed) <$> downloadStats dl
+        replicateM_ 3 $ do
+          _ <- mine c 0 1
+          tip <- fromString . trim <$> cli c 0 ["getbestblockhash"]
+          waitUntil 60 "the new block in the application" ((== tip) <$> memoryTip mem)
+          -- the application tells the node of its new tip
+          chainGetBlock t.node.chain tip >>= mapM_ (nodeNewTip t.node . pure . (.header))
+        _ <- mine c 0 3
+        tip <- fromString . trim <$> cli c 0 ["getbestblockhash"]
+        waitUntil 60 "three more blocks in the application" ((== tip) <$> memoryTip mem)
+        st2 <- downloadStats dl
+        (st2.handed - handedBefore) `shouldBe` 6
+        report impl ("tip mode: " <> show st2.rebuilt <> " blocks rebuilt from compact blocks")
+        when (impl == BitcoinCore) $ st2.rebuilt `shouldSatisfy` (> 0)
+  it "measures the download with one, two and three peers" $
+    withChainOfThree impl $ \c -> do
+      addrs <- mapM (hostAddress c) [0, 1, 2]
+      forM_ [1, 2, 3] $ \k -> do
+        stored <- newTVarIO (0 :: Int, 0 :: Int)
+        mem <- newMemory net
+        let keep _ b = atomically (modifyTVar' stored (\(n, s) -> (n + 1, s + B.length (encode b))))
+        withDownloadNode net (take k addrs) (memoryApplication mem) keep Bulk $ \t _ -> do
+          -- the headers first, so that the time is that of the blocks
+          _ <- waitForBest 120 t ((>= fromIntegral chainLength) . (.height))
+          start <- getCurrentTime
+          waitUntil 300 "every block" ((>= chainLength) . fst <$> readTVarIO stored)
+          end <- getCurrentTime
+          (_, bytes) <- readTVarIO stored
+          let secs = realToFrac (diffUTCTime end start) :: Double
+          report impl $
+            unwords
+              [ show k,
+                "peer(s):",
+                show (round (fromIntegral chainLength / secs) :: Int),
+                "blocks/s,",
+                show (fromIntegral bytes / secs / 1e6),
+                "MB/s,",
+                show bytes,
+                "bytes in",
+                show secs,
+                "s"
+              ]
+
+-- | Print a line of measurement.
+report :: Impl -> String -> IO ()
+report impl s = putStrLn ("      [" <> implName impl <> "] " <> s) >> hFlush stdout
+
+-- | A node connected to the given peers, with a downloader in a mode, the
+-- application given, and a function to store blocks in bulk mode.
+withDownloadNode ::
+  Network ->
+  [String] ->
+  ApplicationFor ->
+  (BlockHeight -> Block -> IO ()) ->
+  Mode ->
+  (TestNode -> Downloader -> IO a) ->
+  IO a
+withDownloadNode net addrs app keep m f =
+  withPublisher $ \pub ->
+    withSubscription pub $ \sub ->
+      withTestNode net addrs withConnection (\cfg -> (setTimeout 600 cfg) {NC.pub = pub, NC.application = app}) $ \t0 -> do
+        let t = TestNode {node = t0.node, events = sub, net = net}
+            cfg =
+              DownloadConfig
+                { node = t0.node,
+                  events = pub,
+                  net = net,
+                  application = app,
+                  store = keep,
+                  downloadParams = params net,
+                  startMode = m,
+                  logger = Logger {level = LevelError, source = "", push = \_ -> return ()}
+                }
+        withDownloader cfg (f t)

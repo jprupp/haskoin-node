@@ -30,6 +30,7 @@ extra-doc-files:
     CHANGELOG.md
     docs/concurrency.md
     docs/full-peer.md
+    docs/block-download.md
 
 source-repository head
   type: git
@@ -46,6 +47,8 @@ library
       Haskoin.Node.Chain.Database
       Haskoin.Node.Chain.Sync
       Haskoin.Node.Compact
+      Haskoin.Node.Download
+      Haskoin.Node.Download.Machine
       Haskoin.Node.Driver
       Haskoin.Node.Eviction
       Haskoin.Node.Logger
@@ -100,6 +103,8 @@ test-suite spec
       Haskoin.Node.Chain.SyncSpec
       Haskoin.Node.ChainSpec
       Haskoin.Node.CompactSpec
+      Haskoin.Node.Download.MachineSpec
+      Haskoin.Node.Download.RegtestSpec
       Haskoin.Node.EvictionSpec
       Haskoin.Node.ListenSpec
       Haskoin.Node.Peer.LockSpec

@@ -38,6 +38,8 @@ Time and randomness are inputs of the transitions, never read inside them.
 | Chain events | `Haskoin.Node.chainEvents` | nothing: forwards |
 | Publishers | NQE, one for peer events, one for chain events, the application's | their subscriber lists |
 | Callers | the application: `getData`, `pingPeer`, `sendMessage` | their own request |
+| Downloader | `Haskoin.Node.Download.withDownloader` | the state of the block download machine |
+| Store and validate workers | the same, two threads | nothing: call the application, one block at a time |
 
 ## Peer process
 
@@ -220,6 +222,35 @@ sent them; the router's handling of the next message of the same peer waits
 in the chain's mailbox (`chainThen`), so the chain sees a peer's headers in
 order. The chain reserves the peer it syncs from (`reservePeer`) and drops
 peers with `killPeer`.
+
+## Block download
+
+`Haskoin.Node.Download` is one thread, the only one to step the machine of
+`Haskoin.Node.Download.Machine`, which is pure. It waits, in one
+transaction, on its own queue of commands, its subscription to the events
+of the node, and a timer of 100 ms; whichever comes first is one input of
+the machine. It reads the headers and the application before a step (where
+a block is on the best chain, how far a peer's chain goes) and sends to the
+peers after it.
+
+The application is called from two workers, one that stores blocks in bulk
+mode and one that validates them in tip mode, so that a slow application
+does not hold up the thread. Each takes one block at a time from a queue
+that the thread fills, and puts its answer (`Stored`, `Validated`) on the
+queue of commands. The queues of the workers are unbounded, but what is in
+them is counted by the machine against its memory budget, and the machine
+asks for no block that would pass it.
+
+The thread reads the node's events through its own subscription, which is
+unbounded like every NQE subscription; it does no IO but sends and reads of
+headers per event, so it keeps up. It does not take part in the allowance
+of pending messages: the router hands each message back.
+
+Properties of the machine over a simulated network of peers that stall,
+leave, withhold blocks and lie about their chains check that every block is
+handed over exactly once, that no peer passes its limit, that no block is
+asked of two peers, that the bytes waiting for the application stay within
+the budget, and that a stalled peer is dropped within its timeout.
 
 ## Reservations
 
