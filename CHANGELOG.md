@@ -211,6 +211,14 @@ network and what it does not.
 - `HeadersOutcome` has `HeadersMarked`, and `ChainEvent` has
   `ChainInvalidated` and `ChainReconsidered`.
 
+### Fixed
+- On Bitcoin Cash, a peer that announces an unknown block with an inventory
+  message is asked for headers every time, as Bitcoin Cash Node asks
+  (`askAnnouncer` of `Haskoin.Node.Chain`). The limit of one request in
+  flight per peer, which is Bitcoin Core's, kept the node from asking a peer
+  whose first request it had ignored in its initial block download, for two
+  minutes.
+
 ## [2.8.0] - Unreleased
 
 Needs haskoin-core 4, and GHC 9.10 or later with it. The protocol machines
