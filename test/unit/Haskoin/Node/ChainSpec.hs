@@ -5,7 +5,7 @@ module Haskoin.Node.ChainSpec (spec) where
 
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
-import Control.Monad (forM_, forever, void)
+import Control.Monad (forM_, forever, replicateM_, void)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (DB)
@@ -108,6 +108,27 @@ expectKilled fp =
     KillPeer -> Just ()
     _ -> Nothing
 
+-- | Send a peer's offending message until it is disconnected: once under the
+-- rules of Bitcoin Core, which disconnects at the first offence; under those
+-- of Bitcoin Cash Node as many times as it takes the score of the offence to
+-- reach 100, and not once fewer.
+offend :: ChainTest -> FakePeer -> Int -> [BlockHeader] -> IO ()
+offend ct fp score hs = do
+  let times = case ct.net.chain of
+        Bitcoin -> 1
+        BitcoinCash -> (100 + score - 1) `div` score
+  forM_ [2 .. times] $ \_ -> do
+    sendHeaders ct fp hs
+    chainSync ct.chain
+    expectNoKill fp
+  sendHeaders ct fp hs
+  expectKilled fp
+  where
+    expectNoKill p =
+      expectNothingWithin 0.2 ("disconnection of " <> show p.peer) p.inbox $ \case
+        KillPeer -> Just ()
+        _ -> Nothing
+
 -- | Fail if the peer is asked for headers or disconnected in time window.
 expectNoRequest :: Double -> FakePeer -> IO ()
 expectNoRequest s fp =
@@ -157,7 +178,6 @@ syncPeer ct label hs = do
   fp <- connectPeer ct label
   _ <- answer ct fp hs
   _ <- waitHeight ct (fromIntegral (length hs))
-  expectSendHeaders fp
   return fp
 
 -- | The header with the first nonce for which its hash is above its target.
@@ -181,7 +201,12 @@ invalidPow h =
         }
 
 spec :: Spec
-spec = forM_ [btcRegTest, bchRegTest] $ \net ->
+spec = do
+  chainSpec
+  referenceSpec
+
+chainSpec :: Spec
+chainSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
   describe ("header chain on " <> net.name) $ do
     t0 <- runIO $ subtract 6000 <$> nowTimestamp
     let main = mkHeaders net 0 net.genesisHeader t0 4500
@@ -205,7 +230,6 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
         r3 <- return (serveHeaders net main g3)
         length r3 `shouldBe` 500
         sendHeaders ct a r3
-        expectSendHeaders a
         expectNoRequest 0.5 a
         best <- waitHeight ct 4500
         nodeHash best `shouldBe` hashAt 4500
@@ -251,7 +275,6 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
         a <- connectPeer ct "a"
         _ <- expectGetHeaders a
         sendHeaders ct a []
-        expectSendHeaders a
         expectNoRequest 1 a
 
       it "syncs against every peer that connects" $ slow $ \ct -> do
@@ -264,7 +287,6 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
         a <- connectPeer ct "a"
         chainPeerConnected ct.chain a.peer
         _ <- answer ct a short
-        expectSendHeaders a
         expectNoRequest 1 a
 
       it "keeps headers across restarts" $ withTestDB $ \db -> do
@@ -332,7 +354,11 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
           _ <- expectGetHeaders b
           chainBlocksAnnounced ct.chain b.peer [hashAt 101]
           sendHeaders ct b (take 5 (drop 49 main))
-          expectNoRequest 1 b
+          -- Bitcoin Cash Node answers an unconnected announcement at once,
+          -- whatever is in flight
+          case net.chain of
+            Bitcoin -> expectNoRequest 1 b
+            BitcoinCash -> void (expectGetHeaders b)
           -- headers that connect answer the request
           sendHeaders ct b (take 5 main)
           _ <- waitHeight ct 5
@@ -348,7 +374,6 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
           _ <- waitHeight ct 5
           sendHeaders ct a (serveHeaders net short g)
           _ <- waitHeight ct 20
-          expectSendHeaders a
           -- b gets its turn once a is done
           void $ answer ct b (take 5 main)
 
@@ -392,23 +417,30 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
         chainBlockMain ct.chain tip `shouldReturn` False
 
     describe "misbehaving peers" $ do
+      -- Bitcoin Cash Node charges 50 for it (@high-hash@)
       it "disconnects a peer that sends headers with invalid proof of work" $
         slow $ \ct -> do
           a <- connectPeer ct "a"
           _ <- expectGetHeaders a
-          sendHeaders ct a [invalidPow (main !! 0)]
-          expectKilled a
+          offend ct a 50 [invalidPow (main !! 0)]
 
-      it "publishes the best block when a batch fails after valid headers" $
+      -- Bitcoin Core checks the proof of work of every header of the
+      -- message before it stores any (@CheckHeadersPoW@); Bitcoin Cash Node
+      -- stores the headers before the one that fails
+      it "keeps the valid headers before one of bad proof of work only on Bitcoin Cash" $
         slow $ \ct -> do
           a <- connectPeer ct "a"
           _ <- expectGetHeaders a
           sendHeaders ct a (take 5 main <> [invalidPow (main !! 5)])
-          expectKilled a
-          bn <- receiveWithin 10 "best block at height 5" ct.events $ \case
-            ChainBestBlock bn | bn.height == 5 -> Just bn
-            _ -> Nothing
-          nodeHash bn `shouldBe` hashAt 5
+          case net.chain of
+            BitcoinCash -> do
+              bn <- receiveWithin 10 "best block at height 5" ct.events $ \case
+                ChainBestBlock bn | bn.height == 5 -> Just bn
+                _ -> Nothing
+              nodeHash bn `shouldBe` hashAt 5
+            Bitcoin -> do
+              expectKilled a
+              (.height) <$> chainGetBest ct.chain `shouldReturn` 0
 
       it "ends the turn of a peer whose full batch brings no new header" $
         slow $ \ct -> do
@@ -419,24 +451,23 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
           -- asked for the headers after 2000, a sends the first 2000 again
           _ <- expectGetHeaders a
           sendHeaders ct a (take 2000 main)
-          expectSendHeaders a
           g <- expectGetHeaders b
-          take 1 g.locator `shouldBe` [hashAt 2000]
+          -- from the parent of the best header, as the reference nodes start
+          take 1 g.locator `shouldBe` [hashAt 1999]
 
+      -- Bitcoin Cash Node charges 20 for it (@disconnected-header@)
       it "disconnects a peer that sends headers that do not form a chain" $
         slow $ \ct -> do
           a <- connectPeer ct "a"
           _ <- expectGetHeaders a
-          sendHeaders ct a [main !! 0, main !! 2]
-          expectKilled a
+          offend ct a 20 [main !! 0, main !! 2]
 
       it "syncs from another peer after disconnecting a misbehaving one" $
         slow $ \ct -> do
           a <- connectPeer ct "a"
           b <- connectPeer ct "b"
           _ <- expectGetHeaders a
-          sendHeaders ct a [invalidPow (main !! 0)]
-          expectKilled a
+          offend ct a 50 [invalidPow (main !! 0)]
           _ <- answer ct b short
           void $ waitHeight ct 20
 
@@ -521,3 +552,157 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
         Just n5 <- chainGetBlock ct.chain (hashAt 5)
         split <- chainGetSplitBlock ct.chain n5 tip
         nodeHash <$> split `shouldBe` Just (hashAt 5)
+
+-- | The rules of the reference nodes for a headers sync: the low-work sync
+-- of Bitcoin Core, the scores of Bitcoin Cash Node, the blocks that the
+-- application marks invalid, and when each node asks for headers
+-- announcements.
+referenceSpec :: Spec
+referenceSpec = describe "headers sync of the reference nodes" $ do
+  t0 <- runIO $ subtract 6000 <$> nowTimestamp
+  let main net = mkHeaders net 0 net.genesisHeader t0 4500
+      -- regtest with the work of 3000 headers as the minimum: a regtest
+      -- header has a work of 2, as the genesis block
+      lowNet = btcRegTest {minimumChainWork = 2 * 3001, name = "btcreg"}
+      low = mkHeaders lowNet 1 lowNet.genesisHeader t0 2500
+      hashOf = headerHash
+  describe "low-work sync of Bitcoin Core" $ do
+    it "takes a chain above the minimum work only after it was downloaded twice" $
+      withChainTest lowNet 600 $ \ct -> do
+        let chain = main lowNet
+        a <- connectPeer ct "a"
+        g1 <- expectGetHeaders a
+        g1.locator `shouldBe` [hashOf lowNet.genesisHeader]
+        sendHeaders ct a (serveHeaders lowNet chain g1)
+        -- the presync goes on from the last header, which is not stored
+        g2 <- expectGetHeaders a
+        take 1 g2.locator `shouldBe` [hashOf (chain !! 1999)]
+        chainGetBlock ct.chain (hashOf (chain !! 1999)) `shouldReturn` Nothing
+        sendHeaders ct a (serveHeaders lowNet chain g2)
+        -- the work is reached: download again from the start
+        g3 <- expectGetHeaders a
+        take 1 g3.locator `shouldBe` [hashOf lowNet.genesisHeader]
+        chainGetBlock ct.chain (hashOf (chain !! 0)) `shouldReturn` Nothing
+        var <- newTVarIO chain
+        sendHeaders ct a (serveHeaders lowNet chain g3)
+        withServer ct a var $ \_ -> do
+          best <- waitHeight ct 4500
+          headerHash best.header `shouldBe` hashOf (last chain)
+
+    it "stores no header of a chain below the minimum work, and syncs from an honest peer next" $
+      withChainTest lowNet 600 $ \ct -> do
+        m <- connectPeer ct "m"
+        b <- connectPeer ct "b"
+        g1 <- expectGetHeaders m
+        sendHeaders ct m (serveHeaders lowNet low g1)
+        g2 <- expectGetHeaders m
+        sendHeaders ct m (serveHeaders lowNet low g2)
+        var <- newTVarIO (main lowNet)
+        withServer ct b var $ \_ -> void (waitHeight ct 4500)
+        stored <- mapM (chainGetBlock ct.chain . hashOf) low
+        length (filter (/= Nothing) stored) `shouldBe` 0
+
+    it "ignores a short message of a chain below the minimum work" $
+      withChainTest lowNet 600 $ \ct -> do
+        m <- connectPeer ct "m"
+        _ <- expectGetHeaders m
+        sendHeaders ct m (take 100 low)
+        expectNoRequest 0.5 m
+        chainGetBlock ct.chain (hashOf (low !! 0)) `shouldReturn` Nothing
+
+  forM_ [btcRegTest, bchRegTest] $ \net -> describe ("invalid blocks on " <> net.name) $ do
+    let chain = main net
+        short = take 20 chain
+        fork n = mkHeaders net 1 (chain !! 14) (t0 + 100) n
+        forkHash i = hashOf (fork 11 !! i)
+    it "follows the best chain without a marked block, tells of it, and refuses headers on it" $
+      withChainTest net 600 $ \ct -> do
+        a <- syncPeer ct "a" short
+        sendHeaders ct a (fork 10)
+        _ <- waitHeight ct 25
+        chainMarkInvalid ct.chain (forkHash 0) `shouldReturn` True
+        receiveWithin 10 "invalidated" ct.events (\case ChainInvalidated n -> Just n.height; _ -> Nothing)
+          `shouldReturn` 16
+        bestHash ct `shouldReturn` hashOf (chain !! 19)
+        chainIsInvalid ct.chain (forkHash 9) `shouldReturn` True
+        chainIsInvalid ct.chain (hashOf (chain !! 19)) `shouldReturn` False
+        tips <- chainTips ct.chain
+        map (\t -> (t.node.height, t.invalid, t.valid.height)) tips
+          `shouldMatchList` [(20, False, 20), (25, True, 15)]
+        -- a new header on the marked branch
+        sendHeaders ct a [fork 11 !! 10]
+        expectKilled a
+        chainGetBlock ct.chain (forkHash 10) `shouldReturn` Nothing
+
+    it "disconnects a peer that sends the marked header itself" $
+      withChainTest net 600 $ \ct -> do
+        a <- syncPeer ct "a" short
+        sendHeaders ct a (fork 10)
+        _ <- waitHeight ct 25
+        True <- chainMarkInvalid ct.chain (forkHash 0)
+        b <- connectPeer ct "b"
+        sendHeaders ct b [fork 10 !! 0]
+        expectKilled b
+
+    it "takes the marks off and follows the branch again" $
+      withChainTest net 600 $ \ct -> do
+        a <- syncPeer ct "a" short
+        sendHeaders ct a (fork 10)
+        _ <- waitHeight ct 25
+        True <- chainMarkInvalid ct.chain (forkHash 0)
+        _ <- waitHeight ct 20
+        chainReconsider ct.chain (forkHash 5) `shouldReturn` True
+        _ <- waitHeight ct 25
+        bestHash ct `shouldReturn` forkHash 9
+        chainReconsider ct.chain (forkHash 5) `shouldReturn` False
+
+    it "keeps the marks across restarts and refuses to mark genesis or an unknown block" $ withTestDB $ \db -> do
+      withChainOn net 600 db $ \ct -> do
+        a <- syncPeer ct "a" short
+        sendHeaders ct a (fork 10)
+        _ <- waitHeight ct 25
+        chainMarkInvalid ct.chain (hashOf net.genesisHeader) `shouldReturn` False
+        chainMarkInvalid ct.chain (hashOf (chain !! 100)) `shouldReturn` False
+        void (chainMarkInvalid ct.chain (forkHash 0))
+      withChainOn net 600 db $ \ct -> do
+        chainIsInvalid ct.chain (forkHash 9) `shouldReturn` True
+        bestHash ct `shouldReturn` hashOf (chain !! 19)
+
+  describe "unconnected announcements" $ do
+    it "costs 20 for each tenth in a row on Bitcoin Cash, and drops the peer at 100" $
+      withChainTest bchRegTest 600 $ \ct -> do
+        let chain = main bchRegTest
+        a <- syncPeer ct "a" (take 20 chain)
+        forM_ [1 .. 49 :: Int] $ \i -> do
+          sendHeaders ct a [chain !! (100 + i)]
+          void (expectGetHeaders a)
+        expectNothingWithin 0.3 "disconnection" a.inbox $ \case
+          KillPeer -> Just ()
+          _ -> Nothing
+        sendHeaders ct a [chain !! 200]
+        expectKilled a
+
+    it "costs nothing on Bitcoin, and gets one request every two minutes" $
+      withChainTest btcRegTest 600 $ \ct -> do
+        let chain = main btcRegTest
+        a <- syncPeer ct "a" (take 20 chain)
+        replicateM_ 60 $ sendHeaders ct a [chain !! 300]
+        _ <- expectGetHeaders a
+        expectNoRequest 0.5 a
+
+  describe "headers announcements" $ do
+    it "are asked for by Bitcoin Core once the peer shows a chain above the minimum work" $
+      withChainTest btcRegTest 600 $ \ct -> do
+        a <- connectPeer ct "a"
+        g <- receiveWithin 10 "getheaders" a.inbox $ \case
+          SendMessage (MGetHeaders g) -> Just g
+          SendMessage MSendHeaders -> error "sendheaders before any header"
+          _ -> Nothing
+        sendHeaders ct a (serveHeaders btcRegTest (take 10 (main btcRegTest)) g)
+        expectSendHeaders a
+
+    it "are asked for by Bitcoin Cash Node right after the handshake" $
+      withChainTest bchRegTest 600 $ \ct -> do
+        a <- connectPeer ct "a"
+        receiveWithin 10 "first message" a.inbox (\case SendMessage m -> Just (msgType m); _ -> Nothing)
+          `shouldReturn` MCSendHeaders

@@ -62,6 +62,7 @@ module Haskoin.Node.Chain.Sync
     PeerStatus (..),
     emptySync,
     peerConnected,
+    peerConnectedIdle,
     peerDisconnected,
     requestSync,
     startSync,
@@ -129,6 +130,14 @@ peerConnected :: (Eq p) => p -> SyncState p -> SyncState p
 peerConnected p s
   | Just _ <- peerStatus p s = s
   | otherwise = s {peers = s.peers <> [(p, Queued)]}
+
+-- | A peer completed the handshake, and was asked for headers at once, as
+-- the reference nodes ask every peer when the best header is less than a
+-- day old: it is not queued.
+peerConnectedIdle :: (Eq p) => p -> SyncState p -> SyncState p
+peerConnectedIdle p s
+  | Just _ <- peerStatus p s = s
+  | otherwise = s {peers = s.peers <> [(p, Idle)]}
 
 -- | A peer disconnected.
 peerDisconnected :: (Eq p) => p -> SyncState p -> SyncState p

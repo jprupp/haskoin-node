@@ -95,6 +95,29 @@ network and what it does not.
   of a connection.
 - The regtest tests have Bitcoin Core and Bitcoin Cash Node connect to the
   node under test, through a relay in their pod.
+- **Header sync by the rules of the reference nodes**, on the connections
+  that the node opens. On Bitcoin, the two-phase headers sync of Bitcoin Core
+  32.1 (`Haskoin.Node.Chain.HeadersSync`, a pure port of `headerssync.cpp`
+  with its unit tests): no header of a chain is stored before the chain
+  shows the anti-DoS work (the minimum chain work of the network, or the
+  tip of the application less 144 blocks), so a peer cannot fill the disk
+  or the memory with cheap headers. On Bitcoin Cash, the rules of Bitcoin
+  Cash Node 29.2.0: its scores for each fault, its count of unconnected
+  announcements, and its automatic finalization, below which no fork is
+  taken (`Haskoin.Node.Chain.Finalization`). What the node does with a
+  `headers` message is `Haskoin.Node.Chain.Receive`.
+- **Invalid blocks.** `chainMarkInvalid` marks a block that the application
+  found invalid: it and its descendants are never followed again, the best
+  header moves to the best chain without it, `ChainInvalidated` is
+  published, and a peer that sends a header on it is judged as the
+  reference node judges it. `chainReconsider` takes marks off,
+  `chainIsInvalid` asks, `chainTips` lists the tips of the tree of headers
+  with the valid part of each branch. The marks are kept in the database.
+- `chainNewTip`, `chainActiveTip`: the chain knows the tip of the
+  application, which `nodeNewTip` and `withNode` tell it; `chainFinalized`.
+- Every peer is asked for headers at once when the best header is less than
+  a day old, as both reference nodes do; the first request starts from the
+  parent of the best header.
 
 ### Changed
 - **What the node sends is what the reference node sends.** Its version is
@@ -116,6 +139,16 @@ network and what it does not.
   peers count only the connections that the node opened.
 - The header database is read through a monad of its own, not a `ReaderT`:
   haskoin-core 4 lifts `BlockHeaders` through every `ReaderT`.
+- The header database is at version 2: it keeps the tips of the tree of
+  headers and the marks of invalid blocks. A database of version 1 is purged
+  when the chain starts, and its headers are synced again.
+- `sendheaders` is sent when the reference node sends it: on Bitcoin once the
+  peer showed a chain above the minimum work, on Bitcoin Cash right after the
+  handshake. It was sent at the end of each turn.
+- On Bitcoin the proof of work of every header of a message is checked
+  before any is stored, and a message that fails keeps none of them.
+- `HeadersOutcome` has `HeadersMarked`, and `ChainEvent` has
+  `ChainInvalidated` and `ChainReconsidered`.
 
 ## [2.8.0] - Unreleased
 

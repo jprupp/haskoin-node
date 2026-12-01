@@ -29,13 +29,14 @@ import Control.Exception (finally)
 import Control.Monad (forM_, forever, replicateM_, void, when)
 import Data.ByteString.Char8 qualified as C8
 import Data.Char (isHexDigit)
-import Data.List (intercalate, isInfixOf, isPrefixOf, tails)
+import Data.List (find, intercalate, isInfixOf, isPrefixOf, tails)
 import Data.Maybe (isJust, mapMaybe)
 import Data.Serialize (encode)
 import Data.Set qualified as Set
 import Data.String (fromString)
 import Data.Text qualified as T
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
+import Network.Socket (SockAddr (..))
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node
@@ -94,6 +95,7 @@ regtests = forM_ [BitcoinCore, BitcoinCashNode] $ \impl -> do
   describe (implName impl) (chainTests impl)
   describe (implName impl <> ", one peer") (peerTests impl)
   describe (implName impl <> ", connecting to this node") (listenTests impl)
+  describe (implName impl <> ", header sync") (headerSyncTests impl)
 
 -- | The node under test with a listener that the nodes of the pod can
 -- connect to, and no peer of its own.
@@ -646,3 +648,111 @@ peerTests impl = do
           Just [b] <- getBlocks net 30 p [fromString h]
           C8.length (encode b) `shouldSatisfy` (> 2097152)
           length b.txs `shouldBe` 41
+
+-- | The header sync of the reference nodes against real ones: the low-work
+-- sync of Bitcoin Core, with a network whose minimum chain work is above
+-- zero; a peer whose chain has too little work beside an honest one; a
+-- syncing peer that stalls; a heavier branch from a second peer; and a block
+-- that the application marks invalid.
+--
+-- The minimum chain work of regtest is zero, so no chain is ever below it,
+-- and Bitcoin Core never starts a low-work sync there. These tests use a
+-- copy of the network of the node with the work of 2400 headers as its
+-- minimum, more than a full message has (each regtest header has a work of 2, the genesis block too),
+-- under the same name, so that the parameters of the low-work sync are those
+-- of regtest. The real nodes do not know of it: only the node under test
+-- refuses to store a chain before it has that work.
+headerSyncTests :: Impl -> Spec
+headerSyncTests impl = do
+  let net0 = implNet impl
+      net = net0 {minimumChainWork = 2 * 2401}
+      withNet c is f = do
+        addrs <- mapM (hostAddress c) is
+        withTestNode net addrs withConnection (setTimeout 600) f
+      waitTipOf c i t = do
+        tip <- fromString <$> cli c i ["getbestblockhash"]
+        waitForBest 120 t ((== tip) . headerHash . (.header))
+      -- the headers messages that the node under test took from its peers
+      counting t f = do
+        n <- newTVarIO (0 :: Int)
+        let go = forever $
+              receive t.events >>= \case
+                PeerEvent (PeerMessage _ (MHeaders (Headers (_ : _)))) -> atomically (modifyTVar' n (+ 1))
+                _ -> return ()
+        withAsync go $ \a -> link a >> f n
+
+  it "syncs a chain above the minimum work, downloading it twice on Bitcoin" $
+    withMinedNode impl 2500 $ \c ->
+      withNet c [0] $ \t -> counting t $ \n -> do
+        bn <- waitTipOf c 0 t
+        bn.height `shouldBe` 2500
+        threadDelay 500000
+        -- Bitcoin Core: 2000 and 500 headers of presync, which reach the
+        -- work, then the same again, given out once the work is reached;
+        -- Bitcoin Cash Node: 2000, then 500
+        readTVarIO n `shouldReturn` case impl of
+          BitcoinCore -> 4
+          BitcoinCashNode -> 2
+
+  it "does not store the chain of a peer below the minimum work while it syncs from an honest node" $
+    withMinedNode impl 2500 $ \c -> do
+      real <- hostAddress c 0
+      t0 <- nowTimestamp
+      let lowBlocks = mkBlocks net 7 net.genesisHeader (t0 - 100000) 2300
+          fake = "/nonexistent/low-work-peer"
+          conn = \case
+            SockAddrUnix path | path == fake -> memoryConnection net (\r -> newTVarIO lowBlocks >>= (`honestRemote` r))
+            sa -> withConnection sa
+      withTestNode net ["unix:" <> fake, real] conn (setTimeout 600) $ \t -> do
+        bn <- waitTipOf c 0 t
+        bn.height `shouldBe` 2500
+        stored <- mapM (chainGetBlock t.node.chain . headerHash . (.header)) lowBlocks
+        -- Bitcoin Core stores no header of a chain below the threshold;
+        -- Bitcoin Cash Node has no such rule and keeps the fork, valid
+        -- but lighter
+        length (filter isJust stored) `shouldBe` case impl of
+          BitcoinCore -> 0
+          BitcoinCashNode -> 2300
+
+  it "replaces a syncing peer that stalls" $ withMinedNode impl 2500 $ \c -> do
+    startNode c 1 ["-connect=" <> nodeAddress c 0]
+    eventually 120 "node 1 to have the chain" ((==) <$> bestOf c 0 <*> bestOf c 1)
+    a0 <- hostAddress c 0
+    a1 <- hostAddress c 1
+    withTestNode net [a0, a1] withConnection (setTimeout 5) $ \t -> do
+      _ <- waitForPeer t
+      _ <- waitForPeer t
+      freezeNode c 0
+      flip finally (thawNode c 0) $ do
+        bn <- waitTipOf c 1 t
+        bn.height `shouldBe` 2500
+
+  it "follows a heavier branch that a second peer has" $ withContainer impl $ \c -> do
+    startNode c 0 []
+    startNode c 1 []
+    _ <- mine c 0 10
+    _ <- mineTo c 1 15 otherAddress
+    withRegtestNode c [0, 1] $ \t -> do
+      bn <- waitTipOf c 1 t
+      bn.height `shouldBe` 15
+
+  it "abandons the branch of a block marked invalid, and follows another" $ withContainer impl $ \c -> do
+    startNode c 0 []
+    startNode c 1 []
+    _ <- mine c 0 20
+    withRegtestNode c [0, 1] $ \t -> do
+      _ <- waitTipOf c 0 t
+      h15 <- blockHashAt c 0 15
+      chainMarkInvalid t.node.chain h15 `shouldReturn` True
+      bn <- waitForBest 30 t ((== 14) . (.height))
+      bn.height `shouldBe` 14
+      -- node 0 goes on on its branch: its announcement builds on the mark
+      a0 <- drop (length ("unix:" :: String)) <$> hostAddress c 0
+      Just p0 <- find (\o -> o.address == SockAddrUnix a0) <$> getPeers t.node.peerMgr
+      _ <- mine c 0 1
+      waitForDisconnect t p0.mailbox
+      (.height) <$> chainGetBest t.node.chain `shouldReturn` 14
+      -- node 1 finds a longer chain without the marked block
+      _ <- mineTo c 1 21 otherAddress
+      bn' <- waitTipOf c 1 t
+      bn'.height `shouldBe` 21
