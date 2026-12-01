@@ -133,8 +133,10 @@ data DownloadConfig = DownloadConfig
     -- | bulk mode: keep this block, at this height. Called from up to
     -- @workers@ threads at once, in any order: it has to be safe for that.
     store :: !(BlockHeight -> Block -> IO ()),
-    -- | the threads that take blocks from the peers and store them; 0 for
-    -- one per capability of the runtime
+    -- | the receivers, and as many workers that store: 0 for one per
+    -- capability of the runtime, four at most. More is not faster: they all
+    -- wait on one queue, and every block wakes each of them (with 24 the
+    -- regtest download ran six times slower than with two).
     workers :: !Int,
     -- | the parameters of the machine: 'params' of the network, or others
     downloadParams :: !Params,
@@ -230,7 +232,7 @@ withDownloader :: DownloadConfig -> (Downloader -> IO a) -> IO a
 withDownloader cfg action = case P.machine cfg.net of
   P.SomeMachine m -> do
     let app = case cfg.application of ApplicationFor f -> f m
-    n <- if cfg.workers > 0 then return cfg.workers else getNumCapabilities
+    n <- if cfg.workers > 0 then return cfg.workers else min 4 <$> getNumCapabilities
     cmds <- newTQueueIO
     stats <- newTVarIO (DownloadStats 0 0 0 [] 0)
     storeQ <- newTQueueIO

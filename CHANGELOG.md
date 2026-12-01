@@ -27,7 +27,10 @@ network and what it does not.
   throughput and latency (16 at first, 2 to 128), keeps what is promised
   under a memory budget, sheds a peer that goes quiet within seconds, and
   takes a block off a peer that says `notfound`. Blocks that the
-  application has are never asked for, so a restart resumes.
+  application has are never asked for, so a restart resumes. Blocks go from the
+  peers to `store` through pools of threads, not through one thread, and
+  `invalidate` forgets the requests for a block marked invalid and for its
+  descendants.
   [docs/block-download.md](docs/block-download.md) has the details.
 - **Inbound connections.** `listen` of `NodeConfig` holds a `Listener` for
   each place where the node accepts connections, and `listenOn` makes one
