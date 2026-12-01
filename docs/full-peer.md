@@ -96,6 +96,10 @@ memory behind it:
 - each followed the blocks found afterwards, one and then three at once;
   Bitcoin Core took the single block as a compact block;
 - each took a transaction that the node announced into its mempool;
+- a block found by the node that connected was fetched by this node as a
+  compact block and passed on to the node that this node connected to;
+- Bitcoin Core, given a compact block with a transaction it lacked, asked
+  this node for it (`getblocktxn`) and got it;
 - neither banned the node, and neither wrote in its log that the node
   misbehaved.
 
@@ -114,11 +118,21 @@ memory behind it:
   application asks a peer for it, or when a peer that connected announces
   one at the tip. There is no scheduler that downloads the chain from many
   peers.
-- **No addresses are given.** A `getaddr` gets an empty answer: the address
-  book does not say yet which addresses are fit to pass on. The place where
-  it will is one function (`addresses` of the `Backend`).
-- **Bans are kept in memory**, and forgotten when the node stops.
-- **No encrypted transport (BIP 324).** The node knows a connection as two
+- **The address book is not the address manager of the reference nodes.**
+  A `getaddr` is answered and addresses are passed on, but from a book that
+  keeps neither the services nor the age of an address, and the two peers
+  that an address is passed on to are drawn at random. The book is used
+  through two calls (`AddressManager`), which a port of the address manager
+  answers the same way.
+- **Five announced blocks at a time.** The machine of Bitcoin Core in
+  haskoin-core fetches at most five blocks that a peer announces at once;
+  the machine of Bitcoin Cash Node leaves the choice of the peer to the block
+  download. Until the node has one, an application fetches what is past
+  that.
+- **No encrypted transport (BIP 324).** Bitcoin Core tries it first on the
+  connections it opens: the node sees bytes that are no message, closes, and
+  Bitcoin Core connects again with the old transport. The log of the node
+  shows that first connection as an invalid message header. The node knows a connection as two
   streams of bytes; a transport is something that turns one such pair into
   another, in front of a `Listener` or of `connect`.
 - **No Bloom filters and no compact block filters**: the node does not offer

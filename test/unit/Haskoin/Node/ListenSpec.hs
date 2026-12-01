@@ -292,7 +292,11 @@ spec = do
             (old, new) = splitAt 20 blocks
             hash = headerHash . (.header)
             cfgA c =
-              c {NC.listen = [listenOn (SockAddrUnix path)], NC.maxInbound = 4, NC.application = memoryApplication memA}
+              c
+                { NC.listen = [listenOn (SockAddrUnix path)],
+                  NC.maxInbound = 4,
+                  NC.application = memoryApplication memA
+                }
             cfgB c = c {NC.application = memoryApplication memB}
         withTestNode net [] withConnection cfgA $ \a ->
           withAsync (followPeers a memA) $ \_ -> do
@@ -534,6 +538,33 @@ spec = do
         -- and another address is welcome
         other <- dial q 2
         eventually 5 "a handshake" (readTVarIO other.shook)
+
+  describe "a banned host" $ do
+    it "is turned away, also after the node has started again" $
+      withSystemTempDirectory "haskoin-node-bans-" $ \dir -> do
+        let run act = withDBAt dir $ \db -> do
+              q <- newTQueueIO
+              let cfg c = c {NC.db = db, NC.listen = [queueListener q], NC.maxInbound = 4}
+              withTestNode net [] withConnection cfg (act q)
+            refused q = do
+              d <- dial q 1
+              eventually 5 "the connection to close" (readTVarIO d.closed)
+              readTVarIO d.shook `shouldReturn` False
+        run $ \q t -> do
+          peerMgrBan t.node.peerMgr (peerAddress 1) 3600
+          refused q
+        run $ \q _ -> do
+          refused q
+          -- the ban is of one host
+          other <- dial q 2
+          eventually 5 "a handshake" (readTVarIO other.shook)
+
+    it "is welcome again when its ban has ended" $
+      withListeningNode 4 $ \q t -> do
+        peerMgrBan t.node.peerMgr (peerAddress 1) 1
+        threadDelay 1200000
+        d <- dial q 1
+        eventually 5 "a handshake" (readTVarIO d.shook)
 
   describe "the inbound slots" $ do
     it "takes no connection without a slot" $

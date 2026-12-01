@@ -352,7 +352,7 @@ seamed _ c = case c of
 
 -- | SEAM: what the machine of a connection is given of a message. On a
 -- connection that this node opened, @headers@ and the blocks of an @inv@
--- are for "Haskoin.Node.Chain" alone (see 'seamed'); everything else, and
+-- are for "Haskoin.Node.Chain" alone (see @seamed@); everything else, and
 -- everything on a connection that a peer opened, is for the machine.
 forMachine :: Role -> Message -> Maybe Message
 forMachine RoleInbound m = Just m
@@ -869,7 +869,8 @@ advanceOn b key m app c input0 = do
     requests a input effects = case (m, input) of
       (P.BitcoinCore _, InMessage (MInv (Inv ivs)))
         | any announced effects -> do
-            let new = nub [h | iv <- ivs, isTxInv iv.invType, let h = TxHash iv.invHash, Map.lookup h a.seenTxs == Just False]
+            let unseen h = Map.lookup h a.seenTxs == Just False
+                new = nub [h | iv <- ivs, isTxInv iv.invType, let h = TxHash iv.invHash, unseen h]
             fresh <- case b.shared of
               Shared _ asked -> atomically $ do
                 seen <- readTVar asked

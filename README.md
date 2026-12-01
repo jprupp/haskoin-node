@@ -723,7 +723,7 @@ without being parsed.
 | Peers          | `Peer`, `PeerEvent`, `PeerException`, `sendMessage`, `judgeMessage`, `getBlocks`, `getTxs`, `getData`, `pingPeer`, `killPeer`, `newOwner`, `reservePeer`, `releasePeer`, `newPeer` |
 | Models of peers | `Judgement`, `Punishment`, `judgementText`, `expectsReject`, `Grants`, `grants`, `grantsFor`, `Permission`, `Permissions` |
 | Blocks         | `blockMutation`, `BlockMutation`, `witnessCheck`, `WitnessCheck`, `segWitHeight` |
-| Peer manager   | `PeerMgr`, `OnlinePeer`, `PeerState`, `Stage`, `DisconnectReason`, `getPeers`, `getOnlinePeer`, `toSockAddr`, `isRoutable` |
+| Peer manager   | `PeerMgr`, `OnlinePeer`, `PeerState`, `Stage`, `DisconnectReason`, `getPeers`, `getOnlinePeer`, `peerMgrBan`, `toSockAddr`, `isRoutable` |
 | Chain          | `Chain`, `ChainEvent`, `chainGetBest`, `chainGetBlock`, `chainGetAncestor`, `chainGetParents`, `chainGetSplitBlock`, `chainBlockMain`, `chainIsSynced`, `chainHasHeaders`, `chainRunHeaders` |
 | Logging        | `Logger`, `LogLevel`, `withLogger`, `withSource`, `logDebug` ... `logError`  |
 
@@ -785,8 +785,10 @@ Every module is exposed and can be imported on its own:
   node: Bitcoin Core discourages and drops a peer at its first offence,
   Bitcoin Cash Node keeps a score and does so at 100. A discouraged host is
   turned away while it would take the last inbound slot, and is the first to
-  be evicted; a banned one is turned away. Both lists are kept in memory and
-  forgotten when the node stops.
+  be evicted; a banned one is turned away. The reference nodes ban only on
+  the word of their operator, and so does this one (`peerMgrBan`); the bans
+  are kept in the database and outlive the node, the discouraged hosts are
+  forgotten when it stops.
 - A payload with a wrong checksum does not end the connection by itself: the
   machine decides, as the reference node does. A payload that does not
   parse, a wrong magic or an oversized payload still does.

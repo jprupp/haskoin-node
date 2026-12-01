@@ -142,7 +142,8 @@ newtype ApplicationFor = ApplicationFor (forall (n :: P.Node). P.Machine n -> Ap
 -- looks at none, and it says it has every transaction, so that the node
 -- asks its peers for none. It does not say it is catching up: a node that
 -- does tells its peers to announce no transaction, and the program that
--- uses this application wants their announcements, to fetch what it likes. With it the node follows the headers, and fetches blocks and
+-- uses this application wants their announcements, to fetch what it likes.
+-- With it the node follows the headers, and fetches blocks and
 -- transactions only when the program asks a peer for them
 -- ('Haskoin.Node.Peer.getBlocks'), as it did before it could serve.
 nullApplication :: Network -> Application n

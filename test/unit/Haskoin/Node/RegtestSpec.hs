@@ -147,6 +147,11 @@ listenTests impl = do
       threadDelay 3000000
       info' <- peerInfo c 0
       info' `shouldSatisfy` ("haskoin" `isInfixOf`)
+      -- Bitcoin Core first tries the encrypted transport of BIP 324, which
+      -- this node does not speak: it sees bytes that are no message header
+      -- and closes, and Bitcoin Core connects again with the old transport.
+      -- That first connection is the one that the node logs as invalid.
+      when (impl == BitcoinCore) $ logged c 0 "retrying with v1 transport" `shouldReturn` True
 
   it "serves its chain to a node that has none, and its new blocks after that" $
     withMinedNode impl 130 $ \c ->

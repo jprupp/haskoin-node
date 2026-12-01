@@ -26,6 +26,7 @@ module Regtest.Podman
     thawNode,
     cli,
     misbehaviourLogged,
+    logged,
     hostAddress,
     nodeAddress,
     inboundAddress,
@@ -269,8 +270,13 @@ cli = cli' 120
 -- nodes log the word when they punish a peer, with the category @net@ or
 -- without it.
 misbehaviourLogged :: Container -> Int -> IO Bool
-misbehaviourLogged c i = do
-  out <- exec c ["sh", "-c", "grep -c -i misbehav " <> dataDir i <> "/regtest/debug.log || true"]
+misbehaviourLogged c i = logged c i "misbehav"
+
+-- | Whether the log of node number @i@ has a line with these words, in
+-- either case. The words go to a shell: letters, digits and spaces only.
+logged :: Container -> Int -> String -> IO Bool
+logged c i wordsWanted = do
+  out <- exec c ["sh", "-c", "grep -c -i '" <> wordsWanted <> "' " <> dataDir i <> "/regtest/debug.log || true"]
   return (filter (`elem` ['0' .. '9']) out /= "0")
 
 -- | Address of node number @i@ for other nodes in the container.

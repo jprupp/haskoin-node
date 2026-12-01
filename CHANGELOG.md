@@ -40,6 +40,20 @@ network and what it does not.
   of `NodeConfig` holds it; `noApplication` serves nothing. The node
   advertises the service bits that the application serves and no more.
   `Haskoin.Node.Application.Memory` is an application in memory, for tests.
+- **Addresses.** A `getaddr` of a peer that connected is answered from the
+  address book, with at most 1000 addresses and 23 percent of those known,
+  as the reference nodes limit it; `addr` and `addrv2` are taken at the rate
+  that the machine allows; and an address that is news is passed on to two
+  other peers. The book is used through `AddressManager` (`learn`, `give`),
+  the two calls that a port of the address manager of the reference nodes
+  answers with its `add` and its `getAddr`.
+- **Bans that outlive the node.** `peerMgrBan` bans a host for a time, as
+  `setban` does; the list is kept in the database of the headers, under the
+  key `0x93` (`BanStore`, `loadBans`, `saveBans`), and read when the node
+  starts. Discouraged hosts are kept in memory only, as in the reference
+  nodes.
+- The driver logs, at the debug level, why the machine dropped a message, in
+  the words of the source of the reference node.
 - `decodeBlock` (`Haskoin.Node.Block`): the bytes of a block that an
   application stores, read as the reference node of the network reads them.
   On Bitcoin Cash a transaction has the old format only: bytes that are a

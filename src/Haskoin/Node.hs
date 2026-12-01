@@ -179,6 +179,7 @@ import Haskoin.Node.Application
 import Haskoin.Node.Driver (newShared)
 import Haskoin.Node.Block
 import Haskoin.Node.Chain
+import Haskoin.Node.Chain.Database (ChainDB (..), loadBans, saveBans)
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer
@@ -490,6 +491,9 @@ withNode cfg action =
           permissions = cfg.permissions,
           listen = cfg.listen,
           maxInbound = cfg.maxInbound,
+          bans =
+            let store = ChainDB {db = cfg.db, cf = cfg.cf}
+             in BanStore {load = loadBans store, save = saveBans store},
           backend =
             Just
               Backend

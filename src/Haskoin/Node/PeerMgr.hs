@@ -120,6 +120,10 @@ module Haskoin.Node.PeerMgr
     peerMgrSync,
     peerMgrThen,
     peerMgrNotify,
+    peerMgrBan,
+    BanStore (..),
+    noBanStore,
+    HostKey,
     getPeers,
     getOnlinePeer,
     ticklePeer,
@@ -149,7 +153,7 @@ import Data.Set qualified as Set
 import Data.Serialize (encode)
 import Data.String.Conversions (cs)
 import Data.Time.Clock
-import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Word (Word32, Word64)
 import GHC.Records (HasField (..))
 import Haskoin
@@ -229,8 +233,21 @@ data PeerMgrConfig = PeerMgrConfig
     -- that peers open. The peer manager answers @ownNonce@ and @addresses@
     -- itself, whatever is given here. With 'Nothing' no machine runs, and a
     -- peer that connects gets the handshake and the pings only.
-    backend :: !(Maybe Backend)
+    backend :: !(Maybe Backend),
+    -- | where the list of banned hosts is kept between runs
+    bans :: !BanStore
   }
+
+-- | The store of the banned hosts: each with the time in seconds when its
+-- ban ends. "Haskoin.Node" keeps them in the database of the headers.
+data BanStore = BanStore
+  { load :: IO [(HostKey, Word64)],
+    save :: [(HostKey, Word64)] -> IO ()
+  }
+
+-- | A store that keeps nothing.
+noBanStore :: BanStore
+noBanStore = BanStore {load = return [], save = const (return ())}
 
 -- | Handle to a running peer manager. Obtain one with 'withPeerMgr', or from
 -- the 'Haskoin.Node.Node' returned by 'Haskoin.Node.withNode'.
@@ -403,7 +420,8 @@ withPeerMgr cfg action = do
     groupKey <- randomIO
     counter <- newTVarIO 0
     discouraged <- newTVarIO Set.empty
-    banned <- newTVarIO Map.empty
+    kept <- cfg.bans.load
+    banned <- newTVarIO (Map.fromList [(h, posixSecondsToUTCTime (fromIntegral t)) | (h, t) <- kept])
     let mgr =
           PeerMgr
             { config = cfg,
@@ -920,8 +938,7 @@ peerReport mgr p r = do
       forM_ host $ \h -> atomically (modifyTVar' mgr.discouraged (Set.insert h))
     BannedFor secs c -> do
       logWarn mgr.config.logger ("Banning peer " <> p.label <> ": " <> c.reason)
-      forM_ host $ \h ->
-        atomically (modifyTVar' mgr.banned (Map.insert h (fromIntegral secs `addUTCTime` now)))
+      forM_ host $ \h -> banHost mgr h (fromIntegral secs)
     Closing why c -> peerInput mgr p (Closed now why c.reason)
   where
     routable a = maybe False (isRoutable . hostToSockAddr . (.address) . snd) (fromNetworkAddressV2 a)
@@ -1054,6 +1071,21 @@ getPeers mgr = filter (isOnline . (.state)) <$> readTVarIO mgr.peers
 -- check its 'state'.
 getOnlinePeer :: PeerMgr -> Peer -> IO (Maybe OnlinePeer)
 getOnlinePeer mgr p = find ((== p) . (.mailbox)) <$> readTVarIO mgr.peers
+
+-- | Ban a host for so long, and keep the list of bans that have not ended.
+banHost :: PeerMgr -> HostKey -> NominalDiffTime -> IO ()
+banHost mgr h secs = do
+  now <- getCurrentTime
+  current <- atomically . stateTVar mgr.banned $ \m ->
+    let m' = Map.filter (> now) (Map.insert h (secs `addUTCTime` now) m) in (m', m')
+  mgr.config.bans.save [(k, floor (utcTimeToPOSIXSeconds t)) | (k, t) <- Map.toList current]
+
+-- | Ban the host of an address for so long, as the operator of a reference
+-- node does with @setban@: no connection from it is taken until the ban
+-- ends, and the ban outlives the node. An address without a host, such as
+-- a Unix socket, cannot be banned.
+peerMgrBan :: PeerMgr -> SockAddr -> NominalDiffTime -> IO ()
+peerMgrBan mgr sa secs = forM_ (hostKey sa) $ \h -> banHost mgr h secs
 
 -- | Give news to the protocol machine of every online connection that has
 -- one: a new tip of the application, a transaction that its mempool took.

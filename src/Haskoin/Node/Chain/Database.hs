@@ -35,6 +35,8 @@ module Haskoin.Node.Chain.Database
     tryHeaders,
     HeadersCheck (..),
     HeadersOutcome (..),
+    loadBans,
+    saveBans,
   )
 where
 
@@ -47,7 +49,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Serialize (Serialize (..), getWord8, putWord8)
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import Database.RocksDB (ColumnFamily, DB)
 import Database.RocksDB qualified as R
 import Database.RocksDB.Query
@@ -81,6 +83,30 @@ instance Serialize VersionKey where
 instance Key VersionKey
 
 instance KeyValue VersionKey Word32
+
+-- | Key of the list of banned hosts.
+data BanListKey = BanListKey
+  deriving stock (Eq, Show)
+
+instance Serialize BanListKey where
+  get = getWord8 >>= guard . (== 0x93) >> return BanListKey
+  put BanListKey = putWord8 0x93
+
+instance Key BanListKey
+
+instance KeyValue BanListKey [(Either Word32 (Word32, Word32, Word32, Word32), Word64)]
+
+-- | The banned hosts, each an IPv4 or an IPv6 address as the socket library
+-- holds it, with the time in seconds when its ban ends. They are kept under
+-- the key @0x93@, next to the headers: the list of bans is the one thing
+-- that the reference nodes keep of their peers between runs
+-- (@banlist.json@), where the hosts they only discourage are forgotten.
+loadBans :: ChainDB -> IO [(Either Word32 (Word32, Word32, Word32, Word32), Word64)]
+loadBans c = maybe [] id <$> retrieveCommon c.db c.cf BanListKey
+
+-- | Replace the list of banned hosts.
+saveBans :: ChainDB -> [(Either Word32 (Word32, Word32, Word32, Word32), Word64)] -> IO ()
+saveBans c = insertCommon c BanListKey
 
 -- | Key of a block header.
 newtype BlockHeaderKey = BlockHeaderKey BlockHash
