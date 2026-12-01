@@ -39,7 +39,7 @@ Time and randomness are inputs of the transitions, never read inside them.
 | Publishers | NQE, one for peer events, one for chain events, the application's | their subscriber lists |
 | Callers | the application: `getData`, `pingPeer`, `sendMessage` | their own request |
 | Downloader | `Haskoin.Node.Download.withDownloader` | the state of the block download machine |
-| Store and validate workers | the same, two threads | nothing: call the application, one block at a time |
+| Receivers, store workers, validate worker | the same: up to four receivers and four store workers, one validator | the parking of blocks (`Parked`), shared, one transaction per change |
 
 ## Peer process
 
@@ -233,9 +233,13 @@ the machine. It reads the headers and the application before a step (where
 a block is on the best chain, how far a peer's chain goes) and sends to the
 peers after it.
 
-The application is called from two workers, one that stores blocks in bulk
-mode and one that validates them in tip mode, so that a slow application
-does not hold up the thread. Each takes one block at a time from a queue
+Blocks do not pass through the thread. Receivers read the publisher of the
+peers directly (`peerMgrEvents`), size each block and park it, then tell
+the thread its hash and size in the same transaction; the thread answers
+with which parked block a worker stores or validates, or lets go of. Store
+workers call the application several at a time; one worker validates, in
+order. A parked block is taken by exactly one worker: the take is one
+transaction. Each takes one block at a time from a queue
 that the thread fills, and puts its answer (`Stored`, `Validated`) on the
 queue of commands. The queues of the workers are unbounded, but what is in
 them is counted by the machine against its memory budget, and the machine

@@ -217,6 +217,13 @@ half an interval per other peer, 288, and 3 compact blocks per block.
   when they are at most 17 above the application's tip, where Bitcoin Core
   walks back from the announced block until it meets its active chain.
 
+## Threads
+
+A block goes from the peer to the application without passing through one
+thread: the thread that reads a peer parses and checks it, a pool of
+receivers sizes and parks it, and a pool of workers stores it. The thread
+of the machine sees only hashes and sizes, and decides.
+
 ## Measured
 
 See the report of the branch, and `Haskoin.Node.Download.RegtestSpec`: the
