@@ -221,6 +221,20 @@ in the chain's mailbox (`chainThen`), so the chain sees a peer's headers in
 order. The chain reserves the peer it syncs from (`reservePeer`) and drops
 peers with `killPeer`.
 
+What the chain keeps for each peer while it takes its headers (the low-work
+sync of Bitcoin Core, the scores of Bitcoin Cash Node) is in `ChainState`,
+and decided by `Haskoin.Node.Chain.Receive`, a pure function of a message
+and of what the chain read of the store; only the chain thread runs it.
+Marking a block invalid, taking marks off and the tip of the application
+are messages to the chain thread too (`chainMarkInvalid`, `chainReconsider`,
+`chainNewTip`), so they are ordered with the headers. The marks are read by
+`chainCheckHeaders` from any connection thread, from the one `TVar` of the
+chain: a check that runs while a block is being marked sees the marks of
+before or of after, and the commit that follows it runs in the chain thread
+after the mark. Such a header is stored, but `commitHeaders` reads the
+marks again and does not make it the best: its branch stays marked through
+its ancestor.
+
 ## Reservations
 
 `Haskoin.Node.Peer.Lock` decides who holds a peer for a long conversation.

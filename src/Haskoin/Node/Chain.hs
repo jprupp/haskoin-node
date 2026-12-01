@@ -53,13 +53,28 @@
 --   which nothing happens at all. A stall in which a peer keeps sending
 --   headers is not quiet; the rules above end that one.
 --
--- * __Headers are kept before the chain has the minimum work.__ Bitcoin Core
---   first checks that a peer's headers reach the network's minimum chain
---   work and only then stores them (its @HeadersSyncState@). This node
---   stores every valid header at once. During the initial sync, a peer can
---   therefore make the node store a fork of low difficulty, at the cost of
---   its proof of work. The deadline above bounds how long one turn can do
---   this, but not the disk used over many turns.
+-- * __The rules of the reference node decide what is kept.__ A message
+--   of headers is taken as Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0
+--   takes it ("Haskoin.Node.Chain.Receive"). On Bitcoin no header is stored
+--   before its chain shows the anti-DoS work: a peer that feeds a long chain
+--   of cheap headers goes through the two-phase sync of Core
+--   ("Haskoin.Node.Chain.HeadersSync") and leaves nothing behind. On
+--   Bitcoin Cash, as in its node, every valid header is stored, and no
+--   fork below the final block is taken ("Haskoin.Node.Chain.Finalization").
+--   The machine of Bitcoin Core in haskoin-core keeps no commitments, so
+--   this cannot be left to it.
+--
+-- * __Every peer once the chain is recent.__ Both reference nodes ask one
+--   peer at a time while the best header is more than a day old, and every
+--   peer that connects after that, starting from the parent of the best
+--   header so that a peer at the same tip answers with one header.
+--
+-- * __The application's verdicts are kept.__ A block that the application
+--   marks invalid ('chainMarkInvalid') is never followed again, nor any
+--   header built on it, and the best header is the best one without it. The
+--   mark is on the block only, and a header is invalid when a marked block
+--   is its ancestor; the tips of the tree of headers, kept by the store, give
+--   the next best branch at once.
 --
 -- * __Most work wins.__ The best chain is the one with the most accumulated
 --   proof of work, not the longest or the first seen, as in every Bitcoin
@@ -787,10 +802,12 @@ chainCommitHeaders ch chk
 commitHeaders :: Chain -> HeadersCheck -> IO ()
 commitHeaders ch chk = do
   before <- withDB ch getBestBlockHeader
-  let after = foldl chooseBest before chk.fresh
-  withDB ch $ do
-    addBlockHeaders chk.fresh
-    when (after /= before) $ setBestBlockHeader after
+  withDB ch (addBlockHeaders chk.fresh)
+  -- a header checked before a mark and stored after it is never the best
+  ms <- (.marks) <$> readTVarIO ch.state
+  eligible <- filterM (fmap not . markedUnder ch ms) chk.fresh
+  let after = foldl chooseBest before eligible
+  when (after /= before) $ withDB ch (setBestBlockHeader after)
   now <- getCurrentTime
   update ch (touchSync now)
   when (before.header /= after.header) $ chainEvent ch (ChainBestBlock after)

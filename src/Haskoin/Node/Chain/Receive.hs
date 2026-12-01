@@ -327,7 +327,7 @@ data Fault = Fault
   }
   deriving stock (Eq, Show)
 
--- | Judge the error of 'Haskoin.Block.Headers.connectBlocks', or of the
+-- | Judge the error of @connectBlocks@ of haskoin-core, or of the
 -- checks of the chain before it, as the reference node would
 -- (@MaybePunishNodeForBlock@ of Core, the scores of @CValidationState::DoS@
 -- of Bitcoin Cash Node). A time too far ahead may be valid later and is not

@@ -34,7 +34,7 @@
 --
 -- Bitcoin Cash Node keeps the time each header was received in memory, and
 -- takes 0 for one loaded from disk. Here the times are kept for each batch
--- of headers, as runs ('Received'), and only for two hours: a header older
+-- of headers, as runs (@Received@), and only for two hours: a header older
 -- than that is final as one loaded from disk is.
 module Haskoin.Node.Chain.Finalization
   ( FinalizationParams (..),

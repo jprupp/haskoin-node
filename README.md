@@ -109,7 +109,7 @@ a full node.
 | Networks        | Every network of haskoin-core: Bitcoin and Bitcoin Cash mainnet, testnets and regtest           |
 | Peer discovery  | DNS seeds and addresses relayed by peers, or a static list of peers                             |
 | Peer management | Version handshake, ping-based latency, peers sorted by median ping, rotation after a maximum age, retry backoff and bans for bad addresses, random choice among learned addresses with one connection per network group; configured peers kept: never rotated, tried again within ten seconds for ever, with a slot kept for each while it is away |
-| Header sync     | Headers downloaded from one peer at a time, with a deadline per turn, connected to the chain with the most work, stored in RocksDB; new blocks followed whether peers announce them with headers or inventory, announcing peers asked at once, and peers polled after a quiet period |
+| Header sync     | By the rules of the reference node: one peer at a time while the best header is more than a day old, every peer after that; on Bitcoin the two-phase low-work sync of Bitcoin Core, so that no chain below the anti-DoS work is stored; on Bitcoin Cash the scores and the finalization of Bitcoin Cash Node; connected to the chain with the most work, stored in RocksDB; blocks marked invalid by the application never followed again; new blocks followed whether peers announce them with headers or inventory, announcing peers asked at once, and peers polled after a quiet period |
 | Events          | Best header changes, sync completion, peer connections and every message received              |
 | Data requests   | Fetch blocks and transactions from a peer, with a timeout; every block checked against its header's Merkle root and witness commitment |
 | Inbound peers   | Listeners on TCP addresses or Unix sockets, a number of inbound slots, and when they are full the eviction of Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0 to make room |
@@ -126,8 +126,8 @@ a full node.
   comes with the package keeps blocks in memory and checks no script.
 - The connections that the node opens are not run by the rules of the
   reference node yet, only those that it accepts: it does not announce its
-  blocks and transactions to the peers it connected to, and syncs headers
-  from one of them at a time. No address is given to a peer that asks.
+  blocks and transactions to the peers it connected to. No address is given
+  to a peer that asks.
   [docs/full-peer.md](docs/full-peer.md) has the whole list.
 - No Bloom filters (BIP-37), compact block filters (BIP-157) or encrypted
   transport (BIP-324).
@@ -368,9 +368,12 @@ only twenty lines because none of that is its concern.
   addresses are picked at random, at most one per network group. An address
   whose connection failed is tried again later each time, and one whose peer
   misbehaved waits a day.
-- The **chain** (`Haskoin.Node.Chain`) asks one peer at a time for headers,
-  connects them to the headers it has, follows the chain with the most work, and
-  stores the headers in RocksDB. It asks a peer for headers whenever the peer
+- The **chain** (`Haskoin.Node.Chain`) asks one peer at a time for headers
+  while its best header is more than a day old, and every peer after that,
+  takes them as the reference node of the network does (on Bitcoin, nothing
+  of a chain below the anti-DoS work is stored), follows the chain with the
+  most work that the application has not marked invalid, and stores the
+  headers in RocksDB. It asks a peer for headers whenever the peer
   announces blocks it does not know, with headers or with inventory, at once if
   another peer holds the turn, and asks every peer when it has heard nothing
   for `timeout` seconds. A turn ends when the peer has nothing more, sends a
@@ -384,6 +387,8 @@ The rules for talking to peers are pure state machines, each in its own module:
 | `Haskoin.Node.PeerMgr.Handshake` | The version handshake, the first stage of a connection         |
 | `Haskoin.Node.PeerMgr.Addresses` | Which address to try next, and when to retry one               |
 | `Haskoin.Node.Chain.Sync`        | Which peer to ask for headers, and when headers count as synced |
+| `Haskoin.Node.Chain.Receive`     | What to do with a `headers` message, by the rules of the reference node |
+| `Haskoin.Node.Chain.HeadersSync` | The two passes over a chain below the anti-DoS work (Bitcoin Core) |
 | `Haskoin.Node.Peer.Request`      | Receiving requested blocks and transactions                    |
 | `Haskoin.Node.Peer.Lock`         | Who may hold a peer for a long conversation                    |
 | `Haskoin.Node.Router`            | The order of each peer's events: announced before its messages |
@@ -408,6 +413,8 @@ Everything is published to the `Publisher NodeEvent` in the configuration:
 | --------------------------------------- | ------------------------------------------------------- |
 | `ChainEvent (ChainBestBlock node)`      | The best header changed, including on start             |
 | `ChainEvent (ChainSynced node)`         | Headers caught up with the network (once)               |
+| `ChainEvent (ChainInvalidated node)`    | The application marked a block invalid: it and its descendants are out |
+| `ChainEvent (ChainReconsidered node)`   | Marks were taken off a block, its ancestors and descendants |
 | `PeerEvent (PeerConnected peer)`        | A peer finished the handshake                           |
 | `PeerEvent (PeerDisconnected peer)`     | An online peer went away                                |
 | `PeerEvent (PeerMessage peer msg)`      | An online peer sent a message: `MInv`, `MBlock`, `MTx` and so on |
@@ -447,6 +454,8 @@ Headers are stored in the column family you configure, or the default one:
 | `0x90`     | header (`BlockNode`) by hash  |
 | `0x91`     | best header                   |
 | `0x92`     | data version                  |
+| `0x93`     | block marked invalid, by hash |
+| `0x94`     | tip of the tree of headers    |
 
 You can keep your own data in the same database, as Haskoin Store does, as long
 as your keys do not start with these bytes. `Haskoin.Node.Chain.Database` has
@@ -518,6 +527,40 @@ synced <- chainIsSynced node.chain
 ancestor of one of the two nodes, which a database that only the node writes
 never does. `chainRunHeaders` runs the header functions of haskoin-core, such
 as `getAncestor`, against the database of the chain.
+
+### Invalid blocks and the tips of the chain
+
+The node checks headers, not blocks. When the application finds a block
+invalid, it tells the chain, which never follows that block or anything built
+on it again, and moves its best header to the best chain without it:
+
+```haskell
+marked <- chainMarkInvalid node.chain badHash   -- False for genesis or an unknown block
+bad <- chainIsInvalid node.chain someHash       -- marked, or built on a marked block
+tips <- chainTips node.chain                    -- every branch, with its valid part
+_ <- chainReconsider node.chain badHash         -- take the marks off again
+nodeNewTip node newHeaders                      -- the application's tip moved
+```
+
+The mark is kept in the database. The chain publishes `ChainBestBlock` first
+if the best header moved, then `ChainInvalidated`, so that a downloader can
+drop its requests for the blocks of the marked branch. A peer that later
+sends a header on the marked block is judged as the reference node judges it:
+Bitcoin Core disconnects it; Bitcoin Cash Node charges 100 for a new header on
+it (`bad-prevblk`) and disconnects an outbound peer that sends the marked
+header itself. `chainTips` gives each tip of the tree of headers with the best
+header of its branch that no mark covers, so that after a mark the next best
+branch is known without waiting for a peer. A block that a peer sends with
+transactions that are not those of its header is not marked: it proves
+nothing about the block of that header (see [Security notes](#security-notes)).
+
+The tip of the application matters to the chain: the work that Bitcoin Core
+asks of a new chain counts from it, and Bitcoin Cash Node finalizes blocks
+ten below it. `withNode` reads `tip` of the application when it starts, and
+`nodeNewTip` tells the chain when it moves. An application that validates
+blocks takes the header chain as the chain to validate: to check scripts only
+near the tip, it compares the height of a block with that of the best header
+(`ChainBestBlock`), which never includes a marked block.
 
 ### Static peers
 
@@ -725,7 +768,7 @@ without being parsed.
 | Models of peers | `Judgement`, `Punishment`, `judgementText`, `expectsReject`, `Grants`, `grants`, `grantsFor`, `Permission`, `Permissions` |
 | Blocks         | `blockMutation`, `BlockMutation`, `witnessCheck`, `WitnessCheck`, `segWitHeight` |
 | Peer manager   | `PeerMgr`, `OnlinePeer`, `PeerState`, `Stage`, `DisconnectReason`, `getPeers`, `getOnlinePeer`, `toSockAddr`, `isRoutable` |
-| Chain          | `Chain`, `ChainEvent`, `chainGetBest`, `chainGetBlock`, `chainGetAncestor`, `chainGetParents`, `chainGetSplitBlock`, `chainBlockMain`, `chainIsSynced`, `chainHasHeaders`, `chainRunHeaders` |
+| Chain          | `Chain`, `ChainEvent`, `chainGetBest`, `chainGetBlock`, `chainGetAncestor`, `chainGetParents`, `chainGetSplitBlock`, `chainBlockMain`, `chainIsSynced`, `chainHasHeaders`, `chainRunHeaders`, `chainMarkInvalid`, `chainReconsider`, `chainIsInvalid`, `chainTips`, `ChainTip`, `chainNewTip`, `chainActiveTip`, `chainFinalized` |
 | Logging        | `Logger`, `LogLevel`, `withLogger`, `withSource`, `logDebug` ... `logError`  |
 
 The lower-level functions that feed messages to the peer manager and the chain
@@ -747,7 +790,10 @@ Every module is exposed and can be imported on its own:
 | `Haskoin.Node.PeerMgr.Addresses` | State machine for the address book                          |
 | `Haskoin.Node.Chain`             | Keeps the header chain in sync                              |
 | `Haskoin.Node.Chain.Sync`        | State machine that decides which peer to ask for headers, and when the chain is synced |
-| `Haskoin.Node.Chain.Database`    | Storage of headers in RocksDB                               |
+| `Haskoin.Node.Chain.Database`    | Storage of headers in RocksDB, with the marks and the tips  |
+| `Haskoin.Node.Chain.HeadersSync` | The two-phase headers sync of Bitcoin Core, as a pure machine |
+| `Haskoin.Node.Chain.Receive`     | What the node does with a `headers` message, by the rules of the reference node |
+| `Haskoin.Node.Chain.Finalization` | The automatic finalization of Bitcoin Cash Node           |
 | `Haskoin.Node.Address`           | Parsing peer addresses, network groups, opening and accepting connections |
 | `Haskoin.Node.Application`       | Everything the node asks of the program that uses it, in one record |
 | `Haskoin.Node.Application.Memory` | An application in memory, for tests                        |
@@ -829,10 +875,45 @@ Every module is exposed and can be imported on its own:
 - Headers are not reported as synced until they have the minimum chain work of
   the network. Above that work, forks from far below the tip on a chain with
   less work are refused.
-- Below that work, during the initial sync, every valid header is stored. A
-  peer can make the node store a fork of low difficulty, at the cost of its
-  proof of work. Bitcoin Core first checks that a peer's headers reach the
-  minimum work before it stores any; this node does not yet.
+- On Bitcoin, no header of a chain is stored before the chain shows the
+  anti-DoS work: the minimum chain work of the network, or the work of the
+  tip of the application less 144 blocks, whichever is more. A full message
+  of headers below it starts the two-phase sync of Bitcoin Core; see
+  [The low-work headers attack](#the-low-work-headers-attack). On Bitcoin
+  Cash, as in Bitcoin Cash Node, every valid header is stored: the
+  checkpoints and the finalization of blocks ten below the tip of the
+  application (after two hours) are the defence there.
+- Each fault of a header is judged as the reference node judges it: Bitcoin
+  Core disconnects; Bitcoin Cash Node charges its own score (50 for a proof
+  of work that fails, 100 for wrong difficulty bits, 20 for headers that do
+  not follow one another and for each tenth unconnected announcement in a
+  row, 10 for an unconnected message too long to be an announcement) and
+  disconnects at 100. The connections that the node opens are charged by
+  the chain alone.
+
+### The low-work headers attack
+
+A header proves work, but on a chain of low difficulty that proof costs
+almost nothing: the first blocks of Bitcoin were mined on ordinary computers.
+An attacker can make millions of such headers, forking from the genesis
+block, and feed them to a new node. If the node stored every valid header
+it was given, it would fill its memory and its disk with a chain that is
+worth nothing, and it cannot know that before it has seen the chain: the work
+of a chain is the sum of the work of its headers.
+
+Bitcoin Core solves this by looking at a chain twice, and the node does the
+same (`Haskoin.Node.Chain.HeadersSync`). The first time, it keeps nothing but
+the sum of the work and one secret bit for every few hundred headers. If the
+peer stops before the sum is enough, or cheats on the rules of difficulty, the
+sync ends and nothing was kept. If the sum reaches the work that the node
+asks of any new chain, the node asks for the same headers again. This time
+each header at a height that got a bit must give the same bit, which a peer
+that does not know the secret cannot arrange for a different chain, and the
+headers are stored only once thousands more have passed that check on top of
+them. A peer that showed a real chain the first time cannot slip in a cheap
+one the second. The memory that a sync costs is bounded whatever the peer
+does: a bit per few hundred headers, at most as many as a chain could have
+at the fastest pace the rules allow, and a buffer of some 15,000 headers.
 - The node trusts the chain with the most work. It checks that a block holds
   the transactions its header commits to, but does not validate the block:
   check the transactions you get from peers before relying on them.

@@ -106,10 +106,13 @@ memory behind it:
   its own handshake and pings, headers from one peer at a time, and blocks
   when the application asks. It announces nothing to the peers it connected
   to, and does not serve them.
-- **Low-work header chains are not defended against as Bitcoin Core does.**
-  The machine asks for the headers again when a chain shows too little work,
-  but the two passes of Bitcoin Core (`headerssync.cpp`) are not ported, and
-  the node does not use them on the connections it opens.
+- **The low-work sync runs only on the connections the node opens.** The
+  chain syncs headers from them by the rules of the reference node, with the
+  two passes of Bitcoin Core (`Haskoin.Node.Chain.HeadersSync`) on Bitcoin.
+  On a connection that a peer opened, the machine of haskoin-core decides,
+  and it keeps no commitments: it stores no header of a chain below the
+  anti-DoS work, so the peer cannot fill the disk, but neither can it sync a
+  long chain from that peer through two passes.
 - **No block download of its own.** The node fetches a block when the
   application asks a peer for it, or when a peer that connected announces
   one at the tip. There is no scheduler that downloads the chain from many

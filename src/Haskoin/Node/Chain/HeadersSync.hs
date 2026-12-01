@@ -53,7 +53,7 @@
 -- heights of 64 bits, the height of the presync computed in 32 bits as
 -- upstream does, and the modulo of a height by the period done unsigned. The
 -- randomness of upstream (the offset of the bits and the key of the hash) is
--- an argument, 'SyncSeed', so that the machine is a function and the tests can
+-- an argument, t'SyncSeed', so that the machine is a function and the tests can
 -- choose it. Where upstream logs and goes on, the result says why
 -- ('SyncAbort'). The caller does the rest of what @net_processing.cpp@
 -- does with the machine; "Haskoin.Node.Chain.Receive" is that part.
