@@ -15,6 +15,15 @@ and `application = noApplication net` give the node of 2.8.0.
 network and what it does not.
 
 ### Added
+- **Invariants by type and property** ([docs/invariants.md](docs/invariants.md)):
+  the peer evicted is an `Evictable` (`toEvictable`, `selectCandidate`),
+  `ConnectionLimits` can only come from `connectionLimits`, a short id is a
+  `ShortId` of six bytes (`shortId` returns one; `toShortId`, `shortIdWord`),
+  and properties state every invariant of eviction, compact blocks, the header
+  store and the timers of a connection. Fixed: a store without a best header
+  throws `MissingBestBlock` instead of calling `error`; the last time a peer
+  was heard no longer moves back when inputs are stamped out of order, and a
+  negative round trip is not recorded; `takeAddress` has no partial index.
 - **Inbound connections.** `listen` of `NodeConfig` holds a `Listener` for
   each place where the node accepts connections, and `listenOn` makes one
   from a TCP address or the path of a Unix socket. A listener is a function

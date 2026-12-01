@@ -906,6 +906,10 @@ The tests are one suite, `spec`, using [hspec](https://hspec.github.io/) and
 
 Set `HASKOIN_TEST_LOG` to see the node's logs while tests run.
 
+[docs/invariants.md](docs/invariants.md) lists what the node must never do,
+module by module, and what enforces each rule: a type that cannot hold a bad
+value, a property of the tests, or both.
+
 CI builds and tests every change with the OS libraries and with
 `stack --nix`, through the workflow that the packages of this family share in
 [jprupp/tools](https://github.com/jprupp/tools), without the regtest tests,

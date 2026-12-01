@@ -30,6 +30,7 @@ extra-doc-files:
     CHANGELOG.md
     docs/concurrency.md
     docs/full-peer.md
+    docs/invariants.md
 
 source-repository head
   type: git
