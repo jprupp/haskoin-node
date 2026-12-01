@@ -44,6 +44,7 @@ library
       Haskoin.Node.Block
       Haskoin.Node.Chain
       Haskoin.Node.Chain.Database
+      Haskoin.Node.Chain.HeadersSync
       Haskoin.Node.Chain.Sync
       Haskoin.Node.Compact
       Haskoin.Node.Driver
@@ -97,6 +98,7 @@ test-suite spec
   other-modules:
       Haskoin.Node.AddressSpec
       Haskoin.Node.BlockSpec
+      Haskoin.Node.Chain.HeadersSyncSpec
       Haskoin.Node.Chain.SyncSpec
       Haskoin.Node.ChainSpec
       Haskoin.Node.CompactSpec
