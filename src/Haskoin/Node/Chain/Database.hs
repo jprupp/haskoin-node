@@ -35,9 +35,11 @@ module Haskoin.Node.Chain.Database
     tryHeaders,
     HeadersCheck (..),
     HeadersOutcome (..),
+    MissingBestBlock (..),
   )
 where
 
+import Control.Exception (Exception, throwIO)
 import Control.Monad (guard, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Reader (ReaderT (..))
@@ -71,6 +73,15 @@ data ChainDB = ChainDB
   }
 
 -- | Key of the data version.
+-- | The store has no best header. 'initChainDB' writes one, so this means
+-- that the database was not initialised, or that something else deleted
+-- the key: the headers cannot be trusted, and the chain stops with this
+-- exception rather than guess.
+data MissingBestBlock = MissingBestBlock
+  deriving stock (Eq, Show)
+
+instance Exception MissingBestBlock
+
 data VersionKey = VersionKey
   deriving stock (Eq, Show)
 
@@ -120,7 +131,7 @@ instance BlockHeaders HeadersIO where
     HeadersIO . ReaderT $ \c -> retrieveCommon c.db c.cf (BlockHeaderKey bh)
   getBestBlockHeader = HeadersIO . ReaderT $ \c ->
     (retrieveCommon c.db c.cf BestBlockKey) >>= \case
-      Nothing -> error "Could not get best block from database"
+      Nothing -> throwIO MissingBestBlock
       Just b -> return b
   setBestBlockHeader bn = HeadersIO . ReaderT $ \c -> insertCommon c BestBlockKey bn
   addBlockHeaders bns =
