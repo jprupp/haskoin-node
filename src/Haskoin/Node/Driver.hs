@@ -67,27 +67,24 @@
 -- below the anti-DoS work, through the two passes, as it can to Bitcoin
 -- Core.
 --
--- = Where the machines are worked around
+-- = No more work-arounds
 --
--- Each of these is marked @SHIM@ in the code, and is to go when haskoin-core
--- changes:
+-- The machines of haskoin-core used to need corrections here (marked
+-- @SHIM@): the services and the name of the node, a @getdata@ cut into
+-- pieces, the headers of a message answered before they were known. They
+-- take all of it from their options and their own state now.
 --
--- * The options of a machine cannot say which services the node offers: the
---   machine of Bitcoin Core always offers the whole chain or its last 288
---   blocks. 'openSession' sets the services in the state after the start,
---   to those that the application serves.
--- * The machine of Bitcoin Cash Node has no option for the name that the
---   node gives itself in its version, and gives that of Bitcoin Cash Node.
---   @perform@ puts the name of the network constants in the version.
--- * A machine answers every item of a @getdata@ in one step, where the nodes
---   answer one block for each pass of their loop. 'advance' cuts a
---   @getdata@ into pieces of one block each and runs them as separate
---   steps, so that one block is read at a time.
--- * The machine of Bitcoin Core reads the environment both as it was before
---   the headers of a message were accepted (whether the last one was known)
---   and as it is after (the headers themselves, to choose the blocks to
---   fetch). @gather@ answers @lookupBlock@ from before and @headerOf@
---   from after.
+-- = What the machines hand over
+--
+-- A machine models one peer; what spans peers it hands over (@Hand@). On
+-- Bitcoin Core the transaction announcements, and the transactions and
+-- @notfound@ that answer a request, go to a memory shared by the
+-- connections ('Shared'): the first connection whose peer announces a
+-- transaction that the application lacks asks for it, and a @notfound@
+-- lets the next announcement ask another peer. The machine of Bitcoin Cash
+-- Node asks by itself, as that node does. The addresses that a machine
+-- chooses to relay go to the peer manager ('HeardAddresses'), which passes
+-- them on to two peers.
 module Haskoin.Node.Driver
   ( -- * The rest of the node
     Backend (..),
@@ -115,7 +112,6 @@ module Haskoin.Node.Driver
     -- * Parts, for tests
     Wanted (..),
     wantedFor,
-    splitGetData,
   )
 where
 
@@ -136,6 +132,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
+import Haskoin.Network.Protocol.BitcoinCashNode.Options qualified as BO
 import Haskoin.Network.Protocol.BitcoinCashNode.State qualified as BS
 import Haskoin.Network.Protocol.BitcoinCore.Constants (locatorVersion)
 import Haskoin.Network.Protocol.BitcoinCore.State qualified as CS
@@ -335,7 +332,7 @@ openSession b role addrNet local opened seed = case P.machine b.net of
   P.SomeMachine m0 ->
     let m = ours m0
         app = case b.application of ApplicationFor f -> f m
-     in Session m app (seamed role (honest app (P.start m (setup m)))) Nothing
+     in Session m app (seamed role (P.start m (setup m))) Nothing
   where
     setup :: P.Machine n -> P.Setup n
     setup _ =
@@ -351,24 +348,31 @@ openSession b role addrNet local opened seed = case P.machine b.net of
           openedAt = opened,
           seed = seed
         }
-    -- The options of this node: its own name, and no encrypted transport,
-    -- which it does not speak.
+    -- The options of this node: its own name, the services that the
+    -- application serves, and no encrypted transport, which it does not
+    -- speak.
     ours :: P.Machine n -> P.Machine n
-    ours = \case
-      P.BitcoinCore o -> P.BitcoinCore o {CS.userAgent = b.net.userAgent, CS.v2Transport = False}
-      m@(P.BitcoinCashNode _) -> m
-
--- | SHIM: the services of the node are those that the application serves.
--- The options of the machines cannot say so (see the module header), so the
--- state is corrected after the start. The bits that are not about serving
--- blocks, such as that of Bitcoin Cash, stay as the machine set them.
-honest :: Application n -> P.Connection n -> P.Connection n
-honest app = \case
-  P.CoreConnection o s -> P.CoreConnection o s {CS.ourServices = fixed s.ourServices}
-  P.BchnConnection o s -> P.BchnConnection o s {BS.ourServices = fixed s.ourServices}
-  where
+    ours m = case m of
+      P.BitcoinCore o ->
+        P.BitcoinCore
+          o
+            { CS.userAgent = b.net.userAgent,
+              CS.v2Transport = False,
+              CS.services = Just (served m (CS.localServices o {CS.v2Transport = False}))
+            }
+      P.BitcoinCashNode o ->
+        P.BitcoinCashNode
+          o
+            { BO.userAgent = Just b.net.userAgent,
+              BO.services = Just (served m (BO.localServices o mempty))
+            }
+    -- The services of the node are those that the application serves; the
+    -- bits that are not about serving blocks, such as that of Bitcoin
+    -- Cash, stay as the node of the machine sets them.
+    served :: P.Machine n -> Word64 -> Word64
+    served m w = case b.application of
+      ApplicationFor f -> (w .&. complement serving) .|. servedServices (f m)
     serving = nodeNetwork .|. nodeNetworkLimited .|. nodeWitness .|. nodeBloom .|. nodeCompactFilters .|. nodeP2PV2
-    fixed w = (w .&. complement serving) .|. servedServices app
 
 -- | SEAM: on a connection that this node opened, the headers are synced by
 -- "Haskoin.Node.Chain", by the rules of the reference node
@@ -399,6 +403,8 @@ seamed _ c = case c of
 forMachine :: Role -> Bool -> Message -> Maybe Message
 forMachine RoleInbound _ m = Just m
 forMachine _ fetching m = case m of
+  -- more than a message may hold: the machine punishes it as its node does
+  MHeaders (Headers hs) | length hs > maxHeaders -> Just m
   MHeaders _ -> Nothing
   MInv (Inv ivs) -> case filter (not . isBlockInv . (.invType)) ivs of
     [] -> Nothing
@@ -434,7 +440,11 @@ data View = View
     -- | the peer asked for the mempool
     wantsMempool :: !Bool,
     -- | this node asked the peer for addresses and has no answer yet
-    awaitsAddresses :: !Bool
+    awaitsAddresses :: !Bool,
+    -- | what the peer asked for and the machine has not served yet: it
+    -- serves one block of a @getdata@ for each pass of the loop of its
+    -- node, at the next tick or before the next message
+    queued :: ![InvVector]
   }
 
 view :: P.Connection n -> View
@@ -470,7 +480,8 @@ view = \case
             stateAnnounced = b.forHeadersRelay,
             stateTxs = maybe [] (.toSend) s.txRelay,
             wantsMempool = maybe False (.sendMempool) s.txRelay,
-            awaitsAddresses = s.getAddrSent
+            awaitsAddresses = s.getAddrSent,
+            queued = s.getDataRequests
           }
   P.BchnConnection _ s ->
     let b = s.blocks
@@ -497,7 +508,8 @@ view = \case
             stateAnnounced = b.toAnnounce,
             stateTxs = s.relay.txsToSend,
             wantsMempool = s.relay.sendMempool,
-            awaitsAddresses = s.getAddrSent
+            awaitsAddresses = s.getAddrSent,
+            queued = s.getDataQueue
           }
 
 -- | The compact block that waits for the transactions of a @blocktxn@.
@@ -524,10 +536,7 @@ data Wanted = Wanted
     -- | transactions that may be sent, or that the peer announced
     txids :: ![TxHash],
     -- | the whole mempool
-    pool :: !Bool,
-    -- | headers that the message brings, which the machine reads back once
-    -- it has accepted them
-    brought :: ![BlockHeader]
+    pool :: !Bool
   }
   deriving stock (Eq, Show)
 
@@ -541,8 +550,7 @@ nothingWanted =
       bodies = [],
       compacts = [],
       txids = [],
-      pool = False,
-      brought = []
+      pool = False
     }
 
 -- | The most entries of an @inv@ or a @getdata@ (@MAX_INV_SZ@).
@@ -594,16 +602,14 @@ wantedFor = \case
            in nothingWanted
                 { lookups = prevs <> map headerHash headers,
                   walks = prevs,
-                  locators = prevs,
-                  brought = headers
+                  locators = prevs
                 }
     MBlock b -> nothingWanted {lookups = [headerHash b.header, b.header.prev]}
     MCompactBlock cb ->
       nothingWanted
         { lookups = [headerHash cb.header, cb.header.prev],
           walks = [cb.header.prev],
-          locators = [cb.header.prev],
-          brought = [cb.header]
+          locators = [cb.header.prev]
         }
     MGetBlockTxn r -> nothingWanted {lookups = [r.hash], bodies = [r.hash]}
     MBlockTxn bt -> nothingWanted {lookups = [bt.hash]}
@@ -616,15 +622,6 @@ wantedFor = \case
     NewTip hs -> nothingWanted {lookups = map headerHash hs, compacts = map headerHash (drop (length hs - 1) hs)}
     RequestBlock h -> nothingWanted {lookups = [h]}
     _ -> nothingWanted
-
--- | Cut the entries of a @getdata@ into pieces that each end with a block,
--- in order: a machine that takes them one after the other answers as it
--- would answer the whole, and reads one block for each.
-splitGetData :: [InvVector] -> [[InvVector]]
-splitGetData ivs = case break (isBlockInv . (.invType)) ivs of
-  (before, blk : rest) -> (before <> [blk]) : splitGetData rest
-  ([], []) -> []
-  (before, []) -> [before]
 
 -- | The answers of one step: what was read for it.
 data Answers = Answers
@@ -752,17 +749,13 @@ toInfo bn status inChain =
 
 -- | The environment of a step, from its answers. The verdicts are those of
 -- a node that validates nothing; 'advance' puts the real ones in.
-environment :: Backend -> Wanted -> Answers -> P.Env n
-environment b w a =
+environment :: Backend -> Answers -> P.Env n
+environment b a =
   (P.defaultEnv a.tipInfo (genesisBlock b.net) a.now)
     { P.initialBlockDownload = a.ibd,
       P.lookupBlock = \h -> snd <$> Map.lookup h a.known,
       P.blockAtHeight = (`Map.lookup` a.active),
-      -- SHIM: the headers of the message are answered as accepted, though
-      -- @lookupBlock@ does not know them yet (see the module header).
-      P.headerOf = \h -> case Map.lookup h a.known of
-        Just (bn, _) -> Just bn.header
-        Nothing -> Map.lookup h broughtHeaders,
+      P.headerOf = \h -> (.header) . fst <$> Map.lookup h a.known,
       P.blockData = \h -> Map.lookup h a.blockBodies >>= decodeBlock b.net,
       P.mempoolTx = (`Map.lookup` a.transactions),
       P.mempoolTxs = a.wholePool,
@@ -781,8 +774,6 @@ environment b w a =
       P.knownTx = \h -> fromMaybe False (Map.lookup h a.seenTxs),
       P.relayedTx = (`Map.lookup` a.transactions)
     }
-  where
-    broughtHeaders = Map.fromList [(headerHash h, h) | h <- w.brought]
 
 -- | The verdict of a machine on headers, from the check of the chain.
 headersVerdict :: P.Machine n -> HeadersCheck -> P.HeadersVerdict n
@@ -941,25 +932,23 @@ lowWorkStep b key m app c lw input hs = case lw of
 -- session named.
 stepOn ::
   forall n. Backend -> Int -> P.Machine n -> Application n -> P.Connection n -> In -> IO (P.Connection n, Step)
-stepOn b key m app c input0 = do
+stepOn b key m app c input = do
   let v0 = view c
-      -- SHIM: one block of a getdata for each step (see the module header)
-      (input, rest) = case input0 of
-        InMessage (MGetData (GetData ivs))
-          | length ivs <= maxInv,
-            piece : pieces@(_ : _) <- splitGetData ivs ->
-              (InMessage (MGetData (GetData piece)), map (InMessage . MGetData . GetData) pieces)
-        _ -> (input0, [])
       asked = wantedFor input
+      queuedBlocks = [BlockHash iv.invHash | iv <- v0.queued, isBlockInv iv.invType]
       w =
         asked
-          { lookups = asked.lookups <> v0.stateBlocks,
-            compacts = asked.compacts <> v0.stateAnnounced,
-            txids = asked.txids <> v0.stateTxs,
+          { lookups = asked.lookups <> v0.stateBlocks <> queuedBlocks,
+            bodies = asked.bodies <> queuedBlocks,
+            compacts =
+              asked.compacts
+                <> v0.stateAnnounced
+                <> [BlockHash iv.invHash | iv <- v0.queued, iv.invType == InvCompactBlock],
+            txids = asked.txids <> v0.stateTxs <> [TxHash iv.invHash | iv <- v0.queued, isTxInv iv.invType],
             pool = asked.pool || v0.wantsMempool
           }
   a <- gather b app key w
-  let env0 = environment b w a
+  let env0 = environment b a
       run env i = P.step env c i
   (c', effects, extra) <- case input of
     InTick -> plain (run env0 P.Tick)
@@ -1015,67 +1004,65 @@ stepOn b key m app c input0 = do
           validated env0 {P.fillCompact = \_ _ -> filled} whole (P.Receive received)
       _ -> plain (run env0 (P.Receive received))
   let v1 = view c'
-      outgoing = concatMap (perform b a input) effects
+      outgoing = concatMap (perform b a (askedFor input <> v0.queued)) effects
       reports =
         [SawVersion ver | InMessage (MVersion ver) <- [input], not v0.versionSeen, v1.versionSeen]
           <> [Handshaken | not v0.connected, v1.connected]
           <> [Pinged rtt | v0.pingNonce /= 0, v1.pingNonce == 0, Just rtt <- [v1.lastPing], v1.lastPing /= v0.lastPing]
           <> extra
-          <> heard v0 a input effects
+          <> heard effects
           <> mapMaybe reported effects
   case b.shared of
     Shared v _ _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
-  wantedNow <- requests a input effects
+  wantedNow <- requests a effects
   let notes = [e.because.reason | e <- effects, P.Ignore <- [e.action]]
-  return (c', Step {out = outgoing, reports, more = wantedNow <> rest, done = v1.closing, notes})
+  return (c', Step {out = outgoing, reports, more = wantedNow, done = v1.closing, notes})
   where
     plain (c', effects) = return (c', effects, [])
-    -- The transactions of an inv to ask the peer for. The machine of
-    -- Bitcoin Core notes an announcement and leaves the asking to the part
-    -- of the node that tracks transaction downloads, which is not ported:
-    -- here the first peer to announce a transaction that the application
-    -- lacks is asked at once, and no other. The machine of Bitcoin Cash
-    -- Node asks by itself.
-    requests :: Answers -> In -> [P.Effect n] -> IO [In]
-    requests a input effects = case (m, input) of
-      (P.BitcoinCore _, InMessage (MInv (Inv ivs)))
-        | any announced effects -> do
-            let unseen h = Map.lookup h a.seenTxs == Just False
-                new = nub [h | iv <- ivs, isTxInv iv.invType, let h = TxHash iv.invHash, unseen h]
-            fresh <- case b.shared of
-              Shared _ asked _ -> atomically $ do
-                seen <- readTVar asked
-                let unasked = filter (`Set.notMember` seen) new
-                    -- the set is only a recent memory: start again when full
-                    kept = if Set.size seen > 50000 then Set.empty else seen
-                writeTVar asked (foldr Set.insert kept unasked)
-                return unasked
-            return (map (InNotice . RequestTx) fresh)
+    -- The transactions to ask the peer for (see "What the machines hand
+    -- over" in the module header). The machine of Bitcoin Core hands every
+    -- announcement over: the first peer to announce a transaction that the
+    -- application lacks is asked at once, and no other; a transaction or a
+    -- notfound that answers frees its hash, for the next announcement to
+    -- ask another peer. The machine of Bitcoin Cash Node asks by itself.
+    requests :: Answers -> [P.Effect n] -> IO [In]
+    requests a effects = case (m, b.shared) of
+      (P.BitcoinCore _, Shared _ asked _) -> do
+        let unseen h = Map.lookup h a.seenTxs == Just False
+            new = nub [h | P.Hand (P.AnnouncedTx _ h) <- map (.action) effects, unseen h]
+            done =
+              concat
+                [ hs
+                | e <- effects,
+                  hs <- case e.action of
+                    P.Hand (P.ReceivedTx h w) -> [[h, w]]
+                    P.Hand (P.TxsNotFound hs) -> [hs]
+                    _ -> []
+                ]
+        fresh <- atomically $ do
+          seen <- readTVar asked
+          let unasked = filter (`Set.notMember` seen) new
+              -- the set is only a recent memory: start again when full
+              kept = if Set.size seen > 50000 then Set.empty else foldr Set.delete seen done
+          writeTVar asked (foldr Set.insert kept unasked)
+          return unasked
+        return (map (InNotice . RequestTx) fresh)
       _ -> return []
-    -- The addresses of an addr or addrv2 that the machine handed to the
-    -- address manager. They are passed on to other peers by the rule of
-    -- both nodes (@ProcessAddrs@): a message of at most ten addresses that
-    -- no getaddr of this node waits for, and of those only the addresses
-    -- seen in the last ten minutes. The machine of Bitcoin Core does not
-    -- say so itself.
-    heard :: View -> Answers -> In -> [P.Effect n] -> [Report]
-    heard v0 a input effects = case input of
-      InMessage (MAddr (Addr as)) -> told (map toNetworkAddressV2 as)
-      InMessage (MAddrV2 (AddrV2 as)) -> told as
-      _ -> []
+    -- The addresses of an addr or addrv2 that the machine took, and those
+    -- that it chose to relay (@RelayAddress@ of both nodes), which the peer
+    -- manager passes on to two peers.
+    heard :: [P.Effect n] -> [Report]
+    heard effects =
+      [HeardAddresses as False | any taken effects, as <- received, not (null as)]
+        <> [HeardAddresses as True | P.Hand (P.RelayAddresses as) <- map (.action) effects, not (null as)]
       where
-        told as
-          | not (any taken effects) = []
-          | otherwise =
-              let news = length as <= 10 && not v0.awaitsAddresses
-                  recent x = fromIntegral x.time > a.now `div` 1000000 - 600
-               in [HeardAddresses as False] <> [HeardAddresses (filter recent as) True | news, any recent as]
+        received = case input of
+          InMessage (MAddr (Addr as)) -> [map toNetworkAddressV2 as]
+          InMessage (MAddrV2 (AddrV2 as)) -> [as]
+          _ -> []
     taken e = case e.action of
       P.Process "addresses to the address manager" -> True
       P.Process "add the addresses to addrman" -> True
-      _ -> False
-    announced e = case e.action of
-      P.Process "transaction announcement" -> True
       _ -> False
     -- The environment with the verdict on headers, and what stores them if
     -- the step shows that the machine kept them.
@@ -1110,39 +1097,31 @@ stepOn b key m app c input0 = do
       _ -> Nothing
 
 -- | What an effect writes to the peer.
-perform :: Backend -> Answers -> In -> P.Effect n -> [Outgoing]
-perform b a input e = case e.action of
-  -- SHIM: the machine of Bitcoin Cash Node gives its own name; this node
-  -- has another (see the module header).
-  P.Send (MVersion v) -> [OutMessage (MVersion (named v))]
+perform :: Backend -> Answers -> [InvVector] -> P.Effect n -> [Outgoing]
+perform b a ivs e = case e.action of
   P.Send (MBlock blk)
     | Just bytes <- stored blk -> [OutPayload MCBlock bytes]
   P.Send m -> [OutMessage m]
   _ -> []
   where
-    named v =
-      Version
-        { version = v.version,
-          services = v.services,
-          timestamp = v.timestamp,
-          addrRecv = v.addrRecv,
-          addrSend = v.addrSend,
-          nonce = v.nonce,
-          userAgent = VarString b.net.userAgent,
-          startHeight = v.startHeight,
-          relay = v.relay
-        }
     -- The bytes of the block as the application has them, when they are
     -- what the peer asked for: the block with its witness data, or any
     -- block on a network that has none.
-    stored blk = case input of
-      InMessage (MGetData (GetData ivs))
-        | any ((== AsStored) . form . (.invType)) ivs -> Map.lookup (headerHash blk.header) a.blockBodies
-      _ -> Nothing
+    stored blk =
+      let h = headerHash blk.header
+       in if any (\iv -> iv.invHash == h.get && form iv.invType == AsStored) ivs
+            then Map.lookup h a.blockBodies
+            else Nothing
     form t
       | t == InvBlock && b.net.segWit = Stripped
       | isBlockInv t = AsStored
       | otherwise = Stripped
+
+-- | The entries of a @getdata@ that an input brings.
+askedFor :: In -> [InvVector]
+askedFor = \case
+  InMessage (MGetData (GetData ivs)) -> ivs
+  _ -> []
 
 -- | How a block is asked for: as it is stored, or without its witness data.
 data Form = AsStored | Stripped

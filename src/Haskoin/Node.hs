@@ -403,7 +403,7 @@ peerEvents ch mgr input output = go R.newRouter
           -- the headers of a peer that this node chose are still for the
           -- chain to sync (see 'Haskoin.Node.Driver.forMachine')
           MHeaders (Headers hs)
-            | online && p.chained -> chainHeaders ch p (map fst hs) >> later (chainThen ch)
+            | online && p.chained && length hs <= 2000 -> chainHeaders ch p (map fst hs) >> later (chainThen ch)
           MInv (Inv ivs)
             | online && p.chained,
               bhs@(_ : _) <- [BlockHash iv.invHash | iv <- ivs, isBlock iv] ->

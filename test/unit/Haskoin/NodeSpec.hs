@@ -175,25 +175,34 @@ spec = do
           payloads <- timeout (10 * 1000 * 1000) . mapM (const (otherPayload nodeEvents)) $ burst
           payloads `shouldBe` Just [B.singleton i | i <- [1 .. 12]]
   describe "untrusted peers" $ do
-    it "disconnects a peer that sends more than 2000 headers"
+    -- Bitcoin Cash Node charges 20 for each message over its limit
+    -- (too-many-headers, oversized-addr), and drops a peer at 100, but not
+    -- one of its configuration (a manual connection, "not punishing
+    -- manually-connected peer"), which the peers of these tests are. So the
+    -- peer stays, and its headers are not taken.
+    it "takes no header from a peer that sends more than 2000, and keeps a configured one"
       $ withTestNodeOpts
-        (defOpts allBlocks) {react = reactWhenOnline [Right (manyHeaders net 2001)]}
+        (defOpts allBlocks) {react = reactWhenOnline (replicate 5 (Right (manyHeaders net 2001)))}
         net
         "too-many-headers"
       $ \TestNode {..} -> do
         p <- waitForPeer nodeEvents
-        waitForDisconnect nodeEvents p
+        expectNothingWithin 3 "a disconnection" nodeEvents $ \case
+          PeerEvent (PeerDisconnected p') | p == p' -> Just ()
+          _ -> Nothing
         (.height) <$> chainGetBest testChain `shouldReturn` 0
-    it "disconnects a peer that sends more than 1000 addresses" $ do
+    it "keeps a configured peer that sends more than 1000 addresses" $ do
       let na = NetworkAddress 0 (inetHostAddress 8333 0x08080808)
           addrs = MAddr (Addr (replicate 1001 (0, na)))
       withTestNodeOpts
-        (defOpts allBlocks) {react = reactWhenOnline [Right addrs]}
+        (defOpts allBlocks) {react = reactWhenOnline (replicate 5 (Right addrs))}
         net
         "too-many-addrs"
         $ \TestNode {..} -> do
           p <- waitForPeer nodeEvents
-          waitForDisconnect nodeEvents p
+          expectNothingWithin 3 "a disconnection" nodeEvents $ \case
+            PeerEvent (PeerDisconnected p') | p == p' -> Just ()
+            _ -> Nothing
     it "disconnects a peer that sends the wrong network magic" $ do
       let bad = runPut (putMessage btc (MPing (Ping 1)))
       withTestNodeOpts

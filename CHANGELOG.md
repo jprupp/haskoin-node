@@ -137,6 +137,17 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **The fixed protocol machines of haskoin-core.** The node takes the
+  services and the name it gives from the options of the machines, which
+  serve a `getdata` one block a pass themselves and learn the headers they
+  accept: the four work-arounds of the driver are gone. What a machine hands
+  over (`Hand`) is routed: transaction announcements, answers and `notfound`
+  to the memory of requests that the connections share, addresses to relay
+  to the peer manager. A payload that does not parse is dropped and the
+  connection stays, as both nodes do; a list over its limit is given to the
+  machine, which punishes it as its node does. `Haskoin.Node.Compact` keeps
+  only `ShortId`: SipHash and the making and rebuilding of compact blocks
+  are the library's.
 - **No monad transformers but those of conduits.** The monads of the header
   store (`HeadersIO`, and the trial run of `tryHeaders`) are newtypes over
   plain functions with their instances written out; the package no longer

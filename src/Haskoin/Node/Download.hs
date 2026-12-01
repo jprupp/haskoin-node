@@ -282,7 +282,8 @@ withDownloader cfg action = case P.machine cfg.net of
         cfg.store (fromIntegral ht) b
         counted stats size
       atomically (writeTQueue cmds (CmdStored h))
-    validateWorker :: Application n -> TQueue (Int, BlockHash, Maybe Peer) -> Parked -> TVar DownloadStats -> TQueue Command -> IO ()
+    validateWorker ::
+      Application n -> TQueue (Int, BlockHash, Maybe Peer) -> Parked -> TVar DownloadStats -> TQueue Command -> IO ()
     validateWorker app q parked stats cmds = forever $ do
       (ht, h, src) <- atomically (readTQueue q)
       unpark parked h >>= \case

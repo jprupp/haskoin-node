@@ -320,6 +320,20 @@ spec = do
         gone <- scripted net q 1 (afterHandshake net (`remoteSend` MMempool))
         eventually 10 "the connection to close" (readTVarIO gone)
 
+    it "drops a payload that does not parse, and keeps the connection, as both nodes do" $ do
+      blocks <- chainOf net 3
+      withServingNode net blocks $ \q _ _ -> do
+        let hashes = map (headerHash . (.header)) blocks
+        answer <- converse net q 1 $ \r -> do
+          -- a ping payload is eight bytes: three, with a right checksum
+          remoteSendRaw r (encodeMessage net (MOther "ping" "\1\2\3"))
+          let fromGenesis = GetHeaders {version = 70012, locator = [headerHash net.genesisHeader], stop = zero}
+          remoteSend r (MGetHeaders fromGenesis)
+          remoteReceiveMatch 10 "headers" r $ \case
+            MHeaders (Headers hs) -> Just (map (headerHash . fst) hs)
+            _ -> Nothing
+        answer `shouldBe` hashes
+
     it "answers getheaders with the headers after the locator" $ do
       blocks <- chainOf net 12
       withServingNode net blocks $ \q _ _ -> do

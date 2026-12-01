@@ -129,7 +129,7 @@ import Data.Function (on)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isJust)
-import Data.Serialize (decode, encode, runGet, runPut)
+import Data.Serialize (Get, decode, encode, get, runGet, runPut)
 import Data.String.Conversions (cs)
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -612,15 +612,17 @@ frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
         if checkSum32 payload /= chk
           then yield (Bad (P.BadChecksum name) Nothing)
           else case runGet (getMessage net) (hdr <> payload) of
-            -- A payload that does not parse ends the connection, as it
-            -- always did here, once the machine has seen it. The reference
-            -- nodes only drop such a message, but they read some payloads
-            -- that this parser refuses and then punish the peer, as for a
-            -- list over its limit; closing is the safe side of both. A
-            -- @sendcmpct@ is the one that the machines read from its bytes.
-            Left e ->
-              yield . Bad (P.BadPayload name payload) $
-                if cmd == MCSendCmpct then Nothing else Just (InvalidPayload cmd (takeWhile (/= '\n') e))
+            -- A payload that does not parse is given to the machine, which
+            -- drops it as both reference nodes do (they catch the error of
+            -- the read and go on), and punishes what its node punishes,
+            -- such as a list over its limit, from the bytes. The
+            -- connection stays open unless the machine closes it.
+            Left e -> case oversized net cmd payload of
+              Just m -> yield (Good m)
+              Nothing -> do
+                liftIO . logDebug logger $
+                  label <> ": payload of " <> cs name <> " not parsed: " <> cs (takeWhile (/= '\n') e)
+                yield (Bad (P.BadPayload name payload) Nothing)
             Right m -> do
               case m of
                 MBlock b -> do
@@ -641,6 +643,32 @@ frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
             _ -> logWarn
       level logger (label <> ": " <> cs (show e))
       throwIO e
+
+-- | A list message whose count passes the limit of the parser, as the
+-- machine of a connection is to see it. The reference nodes read the count,
+-- or the whole list, and then punish a peer that passes the limit, each by
+-- its own rule (Bitcoin Core disconnects, Bitcoin Cash Node charges 20);
+-- the parser of haskoin-core refuses the message at the count. So the
+-- machine is given a message of one item more than the limit, made of
+-- copies of an empty item: it checks the length before it looks at an
+-- item, and punishes as its node does. 'Nothing' for any other payload.
+oversized :: Network -> MessageCommand -> ByteString -> Maybe Message
+oversized net cmd payload = case cmd of
+  MCHeaders -> over 2000 0 $ \n -> MHeaders (Headers (replicate n (net.genesisHeader, VarInt 0)))
+  MCAddr -> over 1000 0 $ \n -> MAddr (Addr (replicate n (0, NetworkAddress 0 (inetHostAddress 0 0))))
+  MCInv -> over 50000 0 $ \n -> MInv (Inv (replicate n emptyInv))
+  MCGetData -> over 50000 0 $ \n -> MGetData (GetData (replicate n emptyInv))
+  MCGetHeaders -> over 101 4 $ \n -> MGetHeaders (GetHeaders 0 (replicate n zero) zero)
+  MCGetBlocks -> over 101 4 $ \n -> MGetBlocks (GetBlocks 0 (replicate n zero) zero)
+  _ -> Nothing
+  where
+    -- the count after so many bytes, when it passes the limit
+    over :: Int -> Int -> (Int -> Message) -> Maybe Message
+    over limit skip make = case runGet (get :: Get VarInt) (B.drop skip payload) of
+      Right (VarInt n) | n > fromIntegral limit -> Just (make (limit + 1))
+      _ -> Nothing
+    emptyInv = InvVector InvTx (zero :: BlockHash).get
+    zero = "0000000000000000000000000000000000000000000000000000000000000000"
 
 -- | Internal conduit to parse messages coming from peer. The header is checked
 -- before the payload is read, so that a peer cannot make the node buffer a
