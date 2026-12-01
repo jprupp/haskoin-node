@@ -190,7 +190,8 @@ stepPeer limits input st =
       | now `diffUTCTime` began > limits.timeout ->
           (st {stage = Disconnecting r now}, [Abort r])
     (Disconnecting _ _, _) -> (st, [])
-    (_, Heard t) -> (st {lastHeard = t}, [])
+    -- the threads that stamp inputs can overtake one another
+    (_, Heard t) -> (st {lastHeard = max st.lastHeard t}, [])
     (_, Refused t e) -> disconnect t (Rejected e)
     (_, Evict t) -> disconnect t Evicted
     (_, Closed t r why) -> disconnect t (ByNode r why)
@@ -202,7 +203,8 @@ stepPeer limits input st =
       | n == n' ->
           ( st
               { stage = Online v Nothing,
-                pings = take 11 (t `diffUTCTime` sent : st.pings)
+                -- a clock that stepped back gives no measure, as in Bitcoin Core
+                pings = take 11 ([t `diffUTCTime` sent | t >= sent] <> st.pings)
               },
             []
           )
