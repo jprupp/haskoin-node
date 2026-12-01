@@ -110,6 +110,8 @@ module Haskoin.Node.PeerMgr
     Stage (..),
     DisconnectReason (..),
     PeerMgr,
+    peerMgrEvents,
+    peerMgrSetFetching,
     withPeerMgr,
     peerMgrBest,
     peerMgrVersion,
@@ -169,6 +171,7 @@ import Haskoin.Node.Address
   )
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Eviction
+import Haskoin.Node.Driver (setFetching)
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer
@@ -1065,6 +1068,21 @@ withConnectLoop mgr act =
 -- come first. Peers in the handshake or being disconnected are left out.
 getPeers :: PeerMgr -> IO [OnlinePeer]
 getPeers mgr = filter (isOnline . (.state)) <$> readTVarIO mgr.peers
+
+-- | The publisher of the events of every peer, before the router of
+-- "Haskoin.Node" orders them: a subscriber gets each message from the
+-- thread that read it, in the order of each peer, but may see messages of a
+-- peer before its 'PeerConnected'. The block downloader reads blocks here,
+-- so that they reach the application without passing through one thread.
+peerMgrEvents :: PeerMgr -> Publisher PeerEvent
+peerMgrEvents mgr = mgr.config.pub
+
+-- | Say whether the block download ("Haskoin.Node.Download") runs: while
+-- it does, the blocks of the connections that the node opened go to it and
+-- not to the protocol machines of those connections
+-- ('Haskoin.Node.Driver.forMachine').
+peerMgrSetFetching :: PeerMgr -> Bool -> IO ()
+peerMgrSetFetching mgr running = forM_ mgr.config.backend $ \b -> setFetching b.shared running
 
 -- | Information about a connection, or 'Nothing' if the peer manager does not
 -- know it. The peer may still be in the handshake, or being disconnected;

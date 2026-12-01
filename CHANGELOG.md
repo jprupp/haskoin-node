@@ -24,6 +24,23 @@ network and what it does not.
   throws `MissingBestBlock` instead of calling `error`; the last time a peer
   was heard no longer moves back when inputs are stamped out of order, and a
   negative round trip is not recorded; `takeAddress` has no partial index.
+- **Block download** (`Haskoin.Node.Download`, `Haskoin.Node.Download.Machine`).
+  The blocks of the best header chain are fetched from every peer that the
+  node connected to, by a pure state machine. Tip mode ports the block
+  download of Bitcoin Core 32.1 and Bitcoin Cash Node 29.2.0: the window of
+  1024 blocks, 16 in flight per peer, the stalling and download timeouts,
+  the choice of peers, direct fetch and compact blocks from three
+  high-bandwidth peers, in-order hand-over to `acceptBlock`. Bulk mode hands
+  every block over as it arrives, with its height, to a `store` function,
+  in any order; it widens the window, sizes each peer's requests by its
+  throughput and latency (16 at first, 2 to 128), keeps what is promised
+  under a memory budget, sheds a peer that goes quiet within seconds, and
+  takes a block off a peer that says `notfound`. Blocks that the
+  application has are never asked for, so a restart resumes. Blocks go from the
+  peers to `store` through pools of threads, not through one thread, and
+  `invalidate` forgets the requests for a block marked invalid and for its
+  descendants.
+  [docs/block-download.md](docs/block-download.md) has the details.
 - **Inbound connections.** `listen` of `NodeConfig` holds a `Listener` for
   each place where the node accepts connections, and `listenOn` makes one
   from a TCP address or the path of a Unix socket. A listener is a function
@@ -120,6 +137,12 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **The block download takes the blocks of the connections the node
+  opened.** While it runs (`peerMgrSetFetching`), their blocks, compact
+  blocks, `blocktxn` and the blocks of a `notfound` go to it and not to the
+  protocol machine (`forMachine` takes a flag); it stores the header of a
+  compact block before the block, and forgets the requests of a block marked
+  invalid on `ChainInvalidated`.
 - **The low-work headers sync on connections that peers open.** The driver
   keeps the state of the two passes of Bitcoin Core next to the machine,
   which keeps none, so a peer that connected can give the node a chain below

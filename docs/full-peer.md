@@ -112,10 +112,15 @@ memory behind it:
   (`forMachine`), so it cannot evict an outbound peer whose chain falls
   behind. On a connection that a peer opened the machine syncs headers,
   and the driver keeps the state of the low-work sync for it.
-- **No block download of its own.** The node fetches a block when the
-  application asks a peer for it, or when a peer that connected announces
-  one at the tip. There is no scheduler that downloads the chain from many
-  peers.
+- **Block download from the connections the node opened.** While
+  `Haskoin.Node.Download` runs, it fetches the chain from every peer that
+  the node connected to, in bulk or at the tip
+  ([block-download.md](block-download.md)): the blocks, compact blocks and
+  `notfound` of those connections go to it and not to their machines, as
+  their headers go to the chain. The blocks of a peer that connected are
+  taken by the protocol machine of its connection. The downloader is
+  started by the program (`withDownloader`), not by `withNode`; without it
+  the machines take the blocks as before.
 - **The address book is not the address manager of the reference nodes.**
   A `getaddr` is answered and addresses are passed on, but from a book that
   keeps neither the services nor the age of an address, and the two peers

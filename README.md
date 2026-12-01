@@ -112,6 +112,7 @@ a full node.
 | Header sync     | By the rules of the reference node: one peer at a time while the best header is more than a day old, every peer after that; on Bitcoin the two-phase low-work sync of Bitcoin Core, so that no chain below the anti-DoS work is stored; on Bitcoin Cash the scores and the finalization of Bitcoin Cash Node; connected to the chain with the most work, stored in RocksDB; blocks marked invalid by the application never followed again; new blocks followed whether peers announce them with headers or inventory, announcing peers asked at once, and peers polled after a quiet period |
 | Events          | Best header changes, sync completion, peer connections and every message received              |
 | Data requests   | Fetch blocks and transactions from a peer, with a timeout; every block checked against its header's Merkle root and witness commitment |
+| Block download  | The blocks of the best header chain from every peer at once (`Haskoin.Node.Download`): in tip mode as the reference node does, in order, with compact blocks; in bulk mode handed over as they arrive, in any order, with as many requests per peer as its throughput justifies under a memory budget, quiet peers shed in seconds, and nothing asked again that the application has |
 | Inbound peers   | Listeners on TCP addresses or Unix sockets, a number of inbound slots, and when they are full the eviction of Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0 to make room |
 | Serving         | A peer that connects is served as the reference node of the network serves it, by that node's rules run as this node (`Haskoin.Node.Driver`): headers, blocks as the application stores them or without witness data, compact blocks (BIP 152), transactions, the mempool, announcements of new blocks and transactions, pings, fee filters; misbehaviour scored as that node scores it |
 | Application     | One record of functions (`Application`) for everything the node asks of the program that uses it: block bytes, transactions, the tip, validation verdicts; an implementation in memory for tests |
@@ -124,8 +125,9 @@ a full node.
   on top of the events.
 - The node validates nothing itself: an `Application` does, and the one that
   comes with the package keeps blocks in memory and checks no script.
-- Blocks are fetched when the application asks: the block download of the
-  reference nodes is not in yet.
+- The block download (`Haskoin.Node.Download`) is started by the program,
+  next to the node, and fetches only from the connections that the node
+  opened.
   [docs/full-peer.md](docs/full-peer.md) has the whole list.
 - No Bloom filters (BIP-37), compact block filters (BIP-157) or encrypted
   transport (BIP-324).
@@ -733,6 +735,48 @@ nothing: it is for tests. The program tells the node what changed with
 that asks for it with its witness data as the bytes that `blockBytes` gave,
 without being parsed.
 
+### Downloading the chain
+
+`Haskoin.Node.Download` fetches the blocks of the best header chain from
+every peer that the node connected to, and hands them to the program. It
+has two modes, and the program switches between them:
+
+- **Bulk**, to catch up: each block goes to the `store` function the
+  moment it arrives, with its height, in any order. The program keeps it in
+  its own files and indexes it later.
+- **Tip**, once the program is close to the best header: blocks go to the
+  `acceptBlock` of the application in the order of the chain, as the
+  reference node connects them, and new blocks come as compact blocks.
+
+```haskell
+import Haskoin.Node.Download
+
+download :: NodeConfig -> Node -> ApplicationFor -> (BlockHeight -> Block -> IO ()) -> IO ()
+download cfg node app keep =
+  withDownloader dcfg $ \dl -> do
+    -- ... wait until the program is within a few blocks of the best header
+    setMode dl Tip
+    forever (threadDelay 1000000)
+  where
+    dcfg =
+      DownloadConfig
+        { node = node,
+          events = cfg.pub,
+          net = cfg.net,
+          application = app,
+          store = keep,
+          downloadParams = params cfg.net,
+          startMode = Bulk,
+          logger = cfg.logger
+        }
+```
+
+When it starts, it asks the application which blocks it already has
+(`blockStatus`), and asks the peers only for the others, so a restart picks
+up where the last run stopped. [docs/block-download.md](docs/block-download.md)
+says what the reference nodes do, what bulk mode does differently, why that
+is safe and polite, and the limits of each mode.
+
 ## Configuration
 
 | Field         | Meaning                                                                   |
@@ -797,6 +841,8 @@ Every module is exposed and can be imported on its own:
 | `Haskoin.Node.Application.Memory` | An application in memory, for tests                        |
 | `Haskoin.Node.Driver`            | Runs the protocol machine of the reference node as this node, on one connection |
 | `Haskoin.Node.Compact`           | SipHash, short ids, making and rebuilding compact blocks    |
+| `Haskoin.Node.Download`          | Downloads the blocks of the best chain from every peer, in bulk or at the tip |
+| `Haskoin.Node.Download.Machine`  | State machine that decides which block to ask of which peer, and when to drop a peer |
 | `Haskoin.Node.Eviction`          | The inbound slots of a node, and which inbound peer makes room when they are full |
 | `Haskoin.Node.Logger`            | Logging                                                     |
 

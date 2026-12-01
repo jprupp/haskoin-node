@@ -25,6 +25,8 @@ module Regtest.Podman
     freezeNode,
     thawNode,
     cli,
+    shell,
+    cliCommand,
     misbehaviourLogged,
     logged,
     hostAddress,
@@ -265,6 +267,17 @@ cli' secs c i args =
 -- | Call RPC method on node number @i@.
 cli :: Container -> Int -> [String] -> IO String
 cli = cli' 120
+
+-- | The command line of @bitcoin-cli@ for node number @i@, for 'shell'.
+cliCommand :: Int -> String
+cliCommand i = unwords ["bitcoin-cli", "-regtest", "-datadir=" <> dataDir i, "-rpcport=" <> show (rpcPort i)]
+
+-- | Run a shell script in the container, with the programs of the node
+-- implementation on the path, for up to ten minutes: for a loop over many
+-- calls, which one @podman exec@ each would make slow.
+shell :: Container -> String -> IO String
+shell c script =
+  execWithin 600 c.pod regtest ["sh", "-c", "PATH=" <> implDir c.impl <> ":$PATH; " <> script]
 
 -- | Whether node number @i@ wrote in its log that a peer misbehaved. Both
 -- nodes log the word when they punish a peer, with the category @net@ or

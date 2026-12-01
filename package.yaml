@@ -21,6 +21,7 @@ extra-doc-files:
   - docs/concurrency.md
   - docs/full-peer.md
   - docs/invariants.md
+  - docs/block-download.md
 extra-source-files:
   - test/regtest/Containerfile
   - test/regtest/install-nodes.sh

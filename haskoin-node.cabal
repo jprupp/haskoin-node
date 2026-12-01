@@ -31,6 +31,7 @@ extra-doc-files:
     docs/concurrency.md
     docs/full-peer.md
     docs/invariants.md
+    docs/block-download.md
 
 source-repository head
   type: git
@@ -50,6 +51,8 @@ library
       Haskoin.Node.Chain.Receive
       Haskoin.Node.Chain.Sync
       Haskoin.Node.Compact
+      Haskoin.Node.Download
+      Haskoin.Node.Download.Machine
       Haskoin.Node.Driver
       Haskoin.Node.Eviction
       Haskoin.Node.Logger
@@ -106,6 +109,8 @@ test-suite spec
       Haskoin.Node.Chain.SyncSpec
       Haskoin.Node.ChainSpec
       Haskoin.Node.CompactSpec
+      Haskoin.Node.Download.MachineSpec
+      Haskoin.Node.Download.RegtestSpec
       Haskoin.Node.EvictionSpec
       Haskoin.Node.FramingSpec
       Haskoin.Node.InvariantSpec

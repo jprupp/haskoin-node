@@ -533,7 +533,8 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
             loop s clock
           FromNode (Tell n) -> feed s [InNotice n] >>= mapM_ (`loop` clock)
           FromPeer (Good m) -> do
-            s' <- feed s (maybe [] (pure . InMessage) (forMachine d.role m))
+            fetching <- liftIO (isFetching d.backend.shared)
+            s' <- feed s (maybe [] (pure . InMessage) (forMachine d.role fetching m))
             liftIO (announce m)
             mapM_ (`loop` clock) s'
           FromPeer (Bad e fatal) -> do

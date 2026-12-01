@@ -93,6 +93,8 @@ module Haskoin.Node.Driver
     Backend (..),
     Shared,
     newShared,
+    setFetching,
+    isFetching,
 
     -- * Sessions
     Session,
@@ -182,9 +184,11 @@ data Backend = Backend
   }
 
 -- | What the connections know of each other: for each, by its number, what
--- the others count; and the transactions that one of them has asked a peer
--- for, so that the others do not ask for them again.
-data Shared = Shared !(TVar (Map Int Summary)) !(TVar (Set TxHash))
+-- the others count; the transactions that one of them has asked a peer
+-- for, so that the others do not ask for them again; and whether the block
+-- download ("Haskoin.Node.Download") runs, which takes the blocks of the
+-- connections that this node opened (see 'forMachine').
+data Shared = Shared !(TVar (Map Int Summary)) !(TVar (Set TxHash)) !(TVar Bool)
 
 -- | What a connection tells the others.
 data Summary = Summary
@@ -202,7 +206,16 @@ data Summary = Summary
 
 -- | No connection yet.
 newShared :: IO Shared
-newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty
+newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newTVarIO False
+
+-- | Say whether the block download runs. While it does, the blocks of the
+-- connections that this node opened go to it and not to their machines.
+setFetching :: Shared -> Bool -> IO ()
+setFetching (Shared _ _ f) = atomically . writeTVar f
+
+-- | Whether the block download runs.
+isFetching :: Shared -> IO Bool
+isFetching (Shared _ _ f) = readTVarIO f
 
 -- | Who opened a connection, as the machine of this node is told.
 data Role
@@ -378,15 +391,24 @@ seamed _ c = case c of
 -- | SEAM: what the machine of a connection is given of a message. On a
 -- connection that this node opened, @headers@ and the blocks of an @inv@
 -- are for the header sync of "Haskoin.Node.Chain" alone (see @seamed@);
--- everything else, and everything on a connection that a peer opened, is
--- for the machine.
-forMachine :: Role -> Message -> Maybe Message
-forMachine RoleInbound m = Just m
-forMachine _ m = case m of
+-- and while the block download runs (the flag), so are the blocks, compact
+-- blocks, their transactions and the blocks of a @notfound@: the scheduler
+-- of "Haskoin.Node.Download" asked for them, and hands them to the
+-- application itself, in bulk without validation. Everything else, and
+-- everything on a connection that a peer opened, is for the machine.
+forMachine :: Role -> Bool -> Message -> Maybe Message
+forMachine RoleInbound _ m = Just m
+forMachine _ fetching m = case m of
   MHeaders _ -> Nothing
   MInv (Inv ivs) -> case filter (not . isBlockInv . (.invType)) ivs of
     [] -> Nothing
     rest -> Just (MInv (Inv rest))
+  MBlock _ | fetching -> Nothing
+  MCompactBlock _ | fetching -> Nothing
+  MBlockTxn _ | fetching -> Nothing
+  MNotFound (NotFound ivs) | fetching -> case filter (not . isBlockInv . (.invType)) ivs of
+    [] -> Nothing
+    rest -> Just (MNotFound (NotFound rest))
   _ -> Just m
 
 -- | The nonce of the version that the session sends.
@@ -687,7 +709,7 @@ gather b app key w = do
   rates <- fetch app.feeRate (nub (wantedTxs <> map txHash (Map.elems transactions <> wholePool)))
   minFee <- app.minFeeRate
   others <- case b.shared of
-    Shared v _ -> Map.elems . Map.delete key <$> readTVarIO v
+    Shared v _ _ -> Map.elems . Map.delete key <$> readTVarIO v
   return
     Answers
       { now = floor (t * 1000000),
@@ -1002,7 +1024,7 @@ stepOn b key m app c input0 = do
           <> heard v0 a input effects
           <> mapMaybe reported effects
   case b.shared of
-    Shared v _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
+    Shared v _ _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
   wantedNow <- requests a input effects
   let notes = [e.because.reason | e <- effects, P.Ignore <- [e.action]]
   return (c', Step {out = outgoing, reports, more = wantedNow <> rest, done = v1.closing, notes})
@@ -1021,7 +1043,7 @@ stepOn b key m app c input0 = do
             let unseen h = Map.lookup h a.seenTxs == Just False
                 new = nub [h | iv <- ivs, isTxInv iv.invType, let h = TxHash iv.invHash, unseen h]
             fresh <- case b.shared of
-              Shared _ asked -> atomically $ do
+              Shared _ asked _ -> atomically $ do
                 seen <- readTVar asked
                 let unasked = filter (`Set.notMember` seen) new
                     -- the set is only a recent memory: start again when full
@@ -1129,4 +1151,4 @@ data Form = AsStored | Stripped
 -- | Forget a connection that ended.
 closeSession :: Backend -> Int -> IO ()
 closeSession b key = case b.shared of
-  Shared v _ -> atomically (modifyTVar' v (Map.delete key))
+  Shared v _ _ -> atomically (modifyTVar' v (Map.delete key))
