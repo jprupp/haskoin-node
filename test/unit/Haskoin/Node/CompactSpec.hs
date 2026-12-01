@@ -58,6 +58,7 @@ told = \case
 
 spec :: Spec
 spec = do
+  invariants
   describe "SipHash-2-4" $ do
     it "gives the 64 vectors of its specification" $
       [sipHash24 0x0706050403020100 0x0f0e0d0c0b0a0908 (B.pack (take n [0 ..])) | n <- [0 .. 63]]
@@ -123,3 +124,48 @@ spec = do
     prop "gives distinct short ids to distinct transactions, here" $ \nonce ->
       let cb = compactBlock ByTxId nonce (blockOf 30)
        in length (nub cb.shortIds) === 29
+
+-- | The invariants of "Haskoin.Node.Compact" that @docs\/invariants.md@
+-- lists, one property each.
+invariants :: Spec
+invariants = describe "invariants" $ do
+  prop "makes a short id of exactly the numbers that fit in six bytes" $ \w ->
+    fmap shortIdWord (toShortId w) === if w < 2 ^ (48 :: Int) then Just w else Nothing
+  prop "places the transactions it carries in strictly increasing positions inside the block" $
+    forAll (choose (1, 40)) $ \n -> \nonce ->
+      let cb = compactBlock ByWitnessId nonce (blockOf n)
+          is = map (fromIntegral . (.index)) cb.prefilled :: [Int]
+       in conjoin
+            [ counterexample "increasing" (and (zipWith (<) is (drop 1 is))),
+              counterexample "inside" (all (< n) is),
+              length cb.shortIds + length cb.prefilled === n
+            ]
+  prop "asks for the missing positions in strictly increasing order, each inside the block" $
+    forAll (choose (2, 40)) $ \n -> \nonce ->
+      forAll (sublistOf [1 .. n - 1]) $ \gone ->
+        let blk = blockOf n
+            pool = [tx | (i, tx) <- zip [0 :: Int ..] blk.txs, i `notElem` gone]
+         in case rebuild ByWitnessId pool (compactBlock ByWitnessId nonce blk) of
+              P.CompactMissing is ->
+                let js = map fromIntegral is :: [Int]
+                 in conjoin
+                      [ counterexample "increasing" (and (zipWith (<) js (drop 1 js))),
+                        counterexample "inside" (all (\j -> j >= 0 && j < n) js),
+                        js === gone
+                      ]
+              P.CompactComplete b -> gone === [] .&&. length b.txs === n
+              other -> counterexample (show (told other)) False
+  prop "fills the gaps only with exactly as many transactions as there are gaps" $
+    forAll (choose (2, 40)) $ \n -> \nonce ->
+      forAll (sublistOf [1 .. n - 1]) $ \gone ->
+        \fewer ->
+          let blk = blockOf n
+              cb = compactBlock ByWitnessId nonce blk
+              pool = [tx | (i, tx) <- zip [0 :: Int ..] blk.txs, i `notElem` gone]
+              sent = [tx | (i, tx) <- zip [0 ..] blk.txs, i `elem` gone]
+              -- one fewer when there is a gap, or one too many
+              wrong = if fewer && not (null sent) then drop 1 sent else sent <> take 1 blk.txs
+           in conjoin
+                [ told (fill ByWitnessId pool cb sent) === Whole (map txHash blk.txs),
+                  told (fill ByWitnessId pool cb wrong) === Malformed
+                ]

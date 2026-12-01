@@ -21,7 +21,7 @@
 -- most connections.
 --
 -- This module is that selection as pure functions, so that it can be tested
--- with the tests of the node (@net_peer_eviction_tests.cpp@) and proved never
+-- with the tests of the node (@net_peer_eviction_tests.cpp@) and shown never
 -- to pick a protected peer:
 --
 -- * 'selectNodeToEvict' ports @SelectNodeToEvict@ of Bitcoin Core 32.1
@@ -41,6 +41,21 @@
 -- way, so which of two equal peers is protected is not defined upstream. This
 -- module sorts stably: among equal peers the one that comes first in the
 -- input stays first.
+--
+-- = What the types rule out
+--
+-- * A peer chosen for eviction is an t'Evictable', which only 'toEvictable'
+--   makes, from a candidate that opened its connection and has no @noban@.
+--   'selectCandidate' cannot return anything else, and every step of the
+--   selection after 'toEvictable' is polymorphic in what it sorts and keeps,
+--   so it can only return one of the candidates it was given.
+-- * A t'ConnectionLimits' is only made by 'connectionLimits': its fields are
+--   read with record dot syntax, but no other code can build one or change
+--   one, so every value has the counts that 'connectionLimits' gives.
+--
+-- What the types cannot say, such as which peers are protected, the
+-- properties of "Haskoin.Node.EvictionSpec" state; @docs\/invariants.md@
+-- lists them.
 module Haskoin.Node.Eviction
   ( -- * Candidates
     Candidate (..),
@@ -49,13 +64,17 @@ module Haskoin.Node.Eviction
     disadvantaged,
 
     -- * Selection
+    Evictable,
+    toEvictable,
+    evictableCandidate,
     selectNodeToEvict,
+    selectCandidate,
     protectByRatio,
     youngestOfLargestGroup,
     evictable,
 
     -- * Slots
-    ConnectionLimits (..),
+    ConnectionLimits,
     connectionLimits,
     maxOutboundFullRelay,
     maxBlockRelayOnly,
@@ -66,10 +85,12 @@ module Haskoin.Node.Eviction
   )
 where
 
+import Data.Function (on)
 import Data.Int (Int64)
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Word (Word64)
+import GHC.Records (HasField (..))
 import Haskoin (AddressNetwork (..))
 
 -- | The node whose selection is used.
@@ -149,7 +170,23 @@ sortLess lt = sortBy cmp
 -- no permission that protects it (@ProtectNoBanConnections@ and
 -- @ProtectOutboundConnections@).
 evictable :: Candidate k -> Bool
-evictable Candidate {noBan = nb, inbound = i} = i && not nb
+evictable c = c.inbound && not c.noBan
+
+-- | A candidate that 'evictable' allows. Only 'toEvictable' makes one, so a
+-- value of this type is a peer that may be evicted, wherever it goes.
+newtype Evictable k = Evictable (Candidate k)
+  deriving stock (Eq, Show)
+
+-- | The candidate, if 'evictable' allows it: the one check of this module
+-- that a peer may be evicted at all.
+toEvictable :: Candidate k -> Maybe (Evictable k)
+toEvictable c
+  | evictable c = Just (Evictable c)
+  | otherwise = Nothing
+
+-- | What the selection knows of the peer.
+evictableCandidate :: Evictable k -> Candidate k
+evictableCandidate (Evictable c) = c
 
 -- | @ReverseCompareNodeMinPingTime@
 reverseMinPing :: Less (Candidate k)
@@ -230,21 +267,28 @@ eraseLastK lt k p xs =
 -- their uptime. What is left are the candidates still open to eviction
 -- (@ProtectEvictionCandidatesByRatio@ of Bitcoin Core).
 protectByRatio :: [Candidate k] -> [Candidate k]
-protectByRatio cs0 =
+protectByRatio = protectByRatioOn id
+
+-- | 'protectByRatio' of anything that has a candidate, so that the
+-- selection can run it on t'Evictable' peers. Being polymorphic, it can
+-- only return elements that it was given.
+protectByRatioOn :: (a -> Candidate k) -> [a] -> [a]
+protectByRatioOn view cs0 =
   let initial = length cs0
       total = initial `div` 2
       byNetwork = total `div` 2
       groups0 =
         sortBy
           (\a b -> compare (snd a) (snd b))
-          [(g, length (filter (inGroup g) cs0)) | g <- [NetGroup Cjdns, NetGroup I2p, LocalGroup, NetGroup Onion]]
+          [ (g, length (filter (inGroup g . view) cs0))
+          | g <- [NetGroup Cjdns, NetGroup I2p, LocalGroup, NetGroup Onion]
+          ]
       (cs1, done) = rounds byNetwork initial groups0 cs0 0
-   in eraseLastK reverseConnected (total - done) (const True) cs1
+   in eraseLastK (reverseConnected `on` view) (total - done) (const True) cs1
   where
     -- The loop of the node: each pass protects a share of each group that
     -- still has peers. The fuel is the number of candidates: a pass that
     -- goes on protects at least one of them.
-    rounds :: Int -> Int -> [(Group, Int)] -> [Candidate k] -> Int -> ([Candidate k], Int)
     rounds limit fuel groups cs done
       | fuel <= 0 || done >= limit || live == 0 = (cs, done)
       | otherwise =
@@ -254,8 +298,6 @@ protectByRatio cs0 =
       where
         live = length (filter ((/= 0) . snd) groups)
     -- One pass over the groups, which ends early once enough are protected.
-    pass ::
-      Int -> Int -> [(Group, Int)] -> [Candidate k] -> Int -> ([(Group, Int)], [Candidate k], Int, Bool)
     pass _ _ [] cs done = ([], cs, done, False)
     pass limit perGroup ((g, count) : rest) cs done
       | count == 0 = again count cs done False
@@ -263,7 +305,7 @@ protectByRatio cs0 =
       | done + delta >= limit = ((g, count) : rest, cs', done + delta, True)
       | otherwise = again (count - delta) cs' (done + delta) True
       where
-        cs' = eraseLastK (networkTime g) perGroup (inGroup g) cs
+        cs' = eraseLastK (networkTime g `on` view) perGroup (inGroup g . view) cs
         delta = length cs - length cs'
         again count' cs'' done' progress =
           let (rest', cs''', done'', progress') = pass limit perGroup rest cs'' done'
@@ -285,62 +327,91 @@ protectByRatio cs0 =
 -- alone if there are any; then the youngest peer of the network group with
 -- the most peers.
 selectNodeToEvict :: EvictionRules -> [Candidate k] -> Maybe k
-selectNodeToEvict rules cs0 =
-  let c1 = filter evictable cs0
-      c2 = eraseLastK netGroupKeyed 4 (const True) c1
-      c3 = eraseLastK reverseMinPing 8 (const True) c2
-      c4 = eraseLastK txTime 4 (const True) c3
+selectNodeToEvict rules cs = (.peer) . evictableCandidate <$> selectCandidate rules cs
+
+-- | The candidate that 'selectNodeToEvict' names. Its type says that
+-- 'evictable' allowed it; it is one of the candidates given.
+selectCandidate :: EvictionRules -> [Candidate k] -> Maybe (Evictable k)
+selectCandidate rules cs0 =
+  let c1 = [e | Just e <- map toEvictable cs0]
+      c2 = eraseLastK (on' netGroupKeyed) 4 (const True) c1
+      c3 = eraseLastK (on' reverseMinPing) 8 (const True) c2
+      c4 = eraseLastK (on' txTime) 4 (const True) c3
       c5 = case rules of
-        CoreEviction -> eraseLastK blockRelayOnlyTime 8 blockRelayOnly c4
+        CoreEviction -> eraseLastK (on' blockRelayOnlyTime) 8 (blockRelayOnly . evictableCandidate) c4
         BchnEviction -> c4
-      c6 = eraseLastK blockTime 4 (const True) c5
+      c6 = eraseLastK (on' blockTime) 4 (const True) c5
       c7 = case rules of
-        CoreEviction -> protectByRatio c6
-        BchnEviction -> eraseLastK reverseConnected (length c6 `div` 2) (const True) c6
-      c8
-        | any preferred c7 = filter preferred c7
-        | otherwise = c7
-   in youngestOfLargestGroup c8
+        CoreEviction -> protectByRatioOn evictableCandidate c6
+        BchnEviction -> eraseLastK (on' reverseConnected) (length c6 `div` 2) (const True) c6
+      c8 = case filter ((.preferEvict) . evictableCandidate) c7 of
+        [] -> c7
+        discouraged -> discouraged
+   in youngestOn evictableCandidate c8
   where
-    blockRelayOnly Candidate {relayTxs = r, relevantServices = s} = not r && s
-    preferred Candidate {preferEvict = p} = p
+    on' lt = lt `on` evictableCandidate
+    blockRelayOnly c = not c.relayTxs && c.relevantServices
 
 -- | The last step of the selection: the first peer, in the order given, of
 -- the network group with the most peers, and among groups of one size the
 -- one whose first peer connected last. The nodes find it in one pass that
 -- compares the size of a group as it grows, which this fold repeats.
 youngestOfLargestGroup :: [Candidate k] -> Maybe k
-youngestOfLargestGroup cs = pick (foldl visit (Map.empty, 0 :: Int, 0 :: Int64, Nothing) cs)
+youngestOfLargestGroup cs = (.peer) <$> youngestOn id cs
+
+-- | 'youngestOfLargestGroup' of anything that has a candidate: one of the
+-- elements given.
+youngestOn :: (a -> Candidate k) -> [a] -> Maybe a
+youngestOn view cs = pick (foldl visit (Map.empty, 0 :: Int, 0 :: Int64, Nothing) cs)
   where
-    visit (groups, most, mostTime, best) c@Candidate {keyedNetGroup = g} =
-      let (first, size) = case Map.lookup g groups of
+    visit (groups, most, mostTime, best) c =
+      let g = (view c).keyedNetGroup
+          (first, size) = case Map.lookup g groups of
             Nothing -> (c, 1)
             Just (f, n) -> (f, n + 1)
           groups' = Map.insert g (first, size) groups
-          groupTime = case first of Candidate {connected = ft} -> ft
+          groupTime = (view first).connected
        in if size > most || (size == most && groupTime > mostTime)
             then (groups', size, groupTime, Just first)
             else (groups', most, mostTime, best)
-    pick (_, _, _, best) = case best of
-      Just Candidate {peer = k} -> Just k
-      Nothing -> Nothing
+    pick (_, _, _, best) = best
 
 -- | The slots of a node, from the most connections it may have
--- (@-maxconnections@).
+-- (@-maxconnections@). Only 'connectionLimits' makes one. Its counts are
+-- read as fields:
+--
+-- * @outboundFullRelay@: connections that the node opens to relay
+--   everything (@m_max_outbound_full_relay@), at most
+--   'maxOutboundFullRelay';
+-- * @outboundBlockRelay@: connections that the node opens to relay blocks
+--   only (@m_max_outbound_block_relay@), at most 'maxBlockRelayOnly';
+-- * @automaticOutbound@: every connection that the node opens by itself,
+--   those two and the feeler (@m_max_automatic_outbound@);
+-- * @inboundSlots@: connections that peers open (@m_max_inbound@).
+--
+-- None is negative, and the inbound slots and the outbound ones but the
+-- feeler never add up to more than the connections allowed. The
+-- constructor is hidden so that no other code can make or change a value
+-- that breaks this.
 data ConnectionLimits = ConnectionLimits
-  { -- | connections that the node opens to relay everything
-    -- (@m_max_outbound_full_relay@)
-    outboundFullRelay :: !Int,
-    -- | connections that the node opens to relay blocks only
-    -- (@m_max_outbound_block_relay@)
-    outboundBlockRelay :: !Int,
-    -- | every connection that the node opens by itself, the feeler included
-    -- (@m_max_automatic_outbound@)
-    automaticOutbound :: !Int,
-    -- | connections that peers open (@m_max_inbound@)
-    inboundSlots :: !Int
+  { full :: !Int,
+    blocks :: !Int,
+    automatic :: !Int,
+    inbound :: !Int
   }
   deriving stock (Eq, Show)
+
+instance HasField "outboundFullRelay" ConnectionLimits Int where
+  getField l = l.full
+
+instance HasField "outboundBlockRelay" ConnectionLimits Int where
+  getField l = l.blocks
+
+instance HasField "automaticOutbound" ConnectionLimits Int where
+  getField l = l.automatic
+
+instance HasField "inboundSlots" ConnectionLimits Int where
+  getField l = l.inbound
 
 -- | @MAX_OUTBOUND_FULL_RELAY_CONNECTIONS@ of both nodes.
 maxOutboundFullRelay :: Int
@@ -370,10 +441,10 @@ connectionLimits most =
       blocks = min maxBlockRelayOnly (total - full)
       automatic = full + blocks + maxFeeler
    in ConnectionLimits
-        { outboundFullRelay = full,
-          outboundBlockRelay = blocks,
-          automaticOutbound = automatic,
-          inboundSlots = max 0 (total - automatic)
+        { full = full,
+          blocks = blocks,
+          automatic = automatic,
+          inbound = max 0 (total - automatic)
         }
 
 -- | What a node does with a connection that it just accepted.

@@ -224,9 +224,9 @@ takeAddress now r allowed book =
     (a, e) : _ -> Just (take_ a e)
     [] -> case filter (allowed . fst) candidates of
       [] -> Nothing
-      others ->
-        let (a, e) = others !! fromIntegral (r `mod` fromIntegral (length others))
-         in Just (take_ a e)
+      others -> case drop (fromIntegral (r `mod` fromIntegral (length others))) others of
+        (a, e) : _ -> Just (take_ a e)
+        [] -> Nothing
   where
     candidates = filter (ready . snd) (Map.toList book.entries)
     take_ a e = (a, setEntry a e {state = InUse} book)

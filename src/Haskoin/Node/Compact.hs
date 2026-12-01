@@ -31,6 +31,9 @@ module Haskoin.Node.Compact
     sipHash24,
 
     -- * Short ids
+    ShortId,
+    toShortId,
+    shortIdWord,
     ShortIdKind (..),
     shortIdKind,
     shortIdKey,
@@ -102,6 +105,24 @@ sipRound (St v0 v1 v2 v3) =
       c2'' = rotateL c2' 32
    in St a0'' b1' c2'' d3'
 
+-- | A short id: six bytes, held in the low bits of a 'Word64'. Only
+-- 'shortId' and 'toShortId' make one, and both keep it below 2^48
+-- ('maxShortId'), so a value of this type always fits the six bytes of
+-- the message. The messages of haskoin-core hold plain 'Word64's;
+-- 'shortIdWord' gives one.
+newtype ShortId = ShortId Word64
+  deriving stock (Eq, Ord, Show)
+
+-- | A short id from a number, if it fits in six bytes.
+toShortId :: Word64 -> Maybe ShortId
+toShortId w
+  | w <= maxShortId = Just (ShortId w)
+  | otherwise = Nothing
+
+-- | The number of a short id, as the messages hold it.
+shortIdWord :: ShortId -> Word64
+shortIdWord (ShortId w) = w
+
 -- | Which id of a transaction the short ids are made from.
 data ShortIdKind
   = -- | the id of the transaction (version 1, Bitcoin Cash)
@@ -127,12 +148,12 @@ shortIdKey header nonce =
 
 -- | The short id of a transaction: six bytes of the SipHash of its id
 -- (@GetShortID@).
-shortId :: ShortIdKind -> (Word64, Word64) -> Tx -> Word64
+shortId :: ShortIdKind -> (Word64, Word64) -> Tx -> ShortId
 shortId kind (k0, k1) tx =
   let TxHash h = case kind of
         ByTxId -> txHash tx
         ByWitnessId -> txWitnessHash tx
-   in sipHash24 k0 k1 (encode h) .&. maxShortId
+   in ShortId (sipHash24 k0 k1 (encode h) .&. maxShortId)
 
 -- | A block as a compact block with this nonce: the coinbase whole, and the
 -- short id of every other transaction (@CBlockHeaderAndShortTxIDs@).
@@ -141,7 +162,7 @@ compactBlock kind nonce blk =
   CompactBlock
     { header = blk.header,
       nonce = nonce,
-      shortIds = map (shortId kind (shortIdKey blk.header nonce)) (drop 1 blk.txs),
+      shortIds = map (shortIdWord . shortId kind (shortIdKey blk.header nonce)) (drop 1 blk.txs),
       prefilled = [PrefilledTx 0 tx | tx <- take 1 blk.txs]
     }
 
@@ -191,7 +212,7 @@ rebuild kind pool cb = case places cb of
     candidates =
       Map.fromListWith
         (\_ _ -> Nothing)
-        [(sid, Just tx) | tx <- pool, let sid = shortId kind key tx, Map.member sid wanted]
+        [(sid, Just tx) | tx <- pool, let sid = shortIdWord (shortId kind key tx), Map.member sid wanted]
 
 -- | Finish a block with the transactions that were missing, in the order of
 -- their positions (@PartiallyDownloadedBlock::FillBlock@). The transactions
@@ -210,7 +231,7 @@ fill kind pool cb sent = case places cb of
     candidates =
       Map.fromListWith
         (\_ _ -> Nothing)
-        [(sid, Just tx) | tx <- pool, let sid = shortId kind key tx, Map.member sid wanted]
+        [(sid, Just tx) | tx <- pool, let sid = shortIdWord (shortId kind key tx), Map.member sid wanted]
     -- each gap takes the next transaction sent; none may be left over
     merge [] [] = Just []
     merge [] (_ : _) = Nothing

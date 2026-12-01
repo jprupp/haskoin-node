@@ -30,6 +30,7 @@ extra-doc-files:
     CHANGELOG.md
     docs/concurrency.md
     docs/full-peer.md
+    docs/invariants.md
 
 source-repository head
   type: git
@@ -101,6 +102,8 @@ test-suite spec
       Haskoin.Node.ChainSpec
       Haskoin.Node.CompactSpec
       Haskoin.Node.EvictionSpec
+      Haskoin.Node.FramingSpec
+      Haskoin.Node.InvariantSpec
       Haskoin.Node.ListenSpec
       Haskoin.Node.Peer.LockSpec
       Haskoin.Node.Peer.RemoteSpec
