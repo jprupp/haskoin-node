@@ -9,7 +9,7 @@ import Control.Monad (forM_, forever, void)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (DB)
-import Haskoin
+import Haskoin hiding (Chain)
 import Haskoin.Node
 import Haskoin.Node.Peer.Lock (Lock (..))
 import Haskoin.Node.Test
@@ -377,7 +377,7 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
         chainBlockMain ct.chain (hashAt 15) `shouldReturn` True
         Just old <- chainGetBlock ct.chain (hashAt 20)
         split <- chainGetSplitBlock ct.chain old best
-        nodeHash split `shouldBe` hashAt 15
+        nodeHash <$> split `shouldBe` Just (hashAt 15)
 
       it "stays on the chain with more work" $ slow $ \ct -> do
         a <- syncPeer ct "a" short
@@ -517,4 +517,4 @@ spec = forM_ [btcRegTest, bchRegTest] $ \net ->
         chainBlockMain ct.chain (hashAt 20) `shouldReturn` True
         Just n5 <- chainGetBlock ct.chain (hashAt 5)
         split <- chainGetSplitBlock ct.chain n5 tip
-        nodeHash split `shouldBe` hashAt 5
+        nodeHash <$> split `shouldBe` Just (hashAt 5)

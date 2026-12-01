@@ -44,11 +44,12 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Conduit.Network (sinkSocket)
 import Data.List (elemIndex)
+import Data.Maybe (fromMaybe)
 import Data.Streaming.Network (clientSettingsTCP, getReadBufferSize, getSocketFamilyTCP)
 import Data.String.Conversions (cs)
 import Data.Time.Clock (NominalDiffTime)
 import Data.Word (Word16, Word8)
-import Haskoin (AddressNetwork (..), HostAddress, Network (..), sockToHostAddress)
+import Haskoin (AddressNetwork (..), HostAddress, Network (..), inetHostAddress, sockToHostAddress)
 import Haskoin.Node.Peer (Conduits (..), WithConnection)
 import Network.Socket
   ( AddrInfo (..),
@@ -260,11 +261,9 @@ withConnection sa f = case sa of
 -- | The address of a peer as the version message carries it: the zero
 -- address for a Unix socket, which has none, as Bitcoin Core sends when it
 -- does not know the address. haskoin-core's 'sockToHostAddress' takes only
--- IPv4 and IPv6 addresses, and stops the program on any other.
+-- IPv4 and IPv6 addresses, and gives 'Nothing' for any other.
 peerHostAddress :: SockAddr -> HostAddress
-peerHostAddress = \case
-  SockAddrUnix _ -> sockToHostAddress (SockAddrInet 0 0)
-  sa -> sockToHostAddress sa
+peerHostAddress sa = fromMaybe (inetHostAddress 0 0) (sockToHostAddress sa)
 
 -- | How the node at a socket address sees this node, for its model
 -- ("Haskoin.Node.Peer.Remote"): the network of the address, and whether it is

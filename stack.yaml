@@ -12,4 +12,8 @@ extra-deps:
   - rocksdb-query-0.7.0
   - nqe-0.7.0
   - podman-test-0.1.0
-  - haskoin-core-3.0.0
+  # haskoin-core 4.0.0 is not on Hackage yet: this commit of its repository
+  # stands in for it, and must become the Hackage release, haskoin-core-4.0.0,
+  # before haskoin-node is released.
+  - git: /home/jprupp/Source/haskoin-core
+    commit: a13d949028af0133051d3cc4dd26b4d4912fc371

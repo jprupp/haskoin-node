@@ -36,8 +36,8 @@ import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node
 import Haskoin.Node qualified as NC (NodeConfig (..))
 import Haskoin.Node.Peer.Remote (Facts (..), newRemote, predict)
+import Haskoin.Node.Peer.Remote qualified as Model (Remote (..))
 import Haskoin.Node.Test
-import Network.Socket (SockAddr (..))
 import Regtest.Podman
 import System.Environment (lookupEnv)
 import Test.Hspec
@@ -143,7 +143,7 @@ chainTests impl = do
       new.height `shouldBe` 12
       chainBlockMain t.node.chain (headerHash old.header) `shouldReturn` False
       split <- chainGetSplitBlock t.node.chain old new
-      split.height `shouldBe` 7
+      (.height) <$> split `shouldBe` Just 7
 
   it "follows a reorganization found in a burst" $
     withMinedNode impl 120 $ \c ->
@@ -309,11 +309,11 @@ peerTests impl = do
   it "hears the handshake that the model predicts" $ withMinedNode impl 1 $ \c ->
     withRegtestNode c [0] $ \t -> do
       heard <- handshakeHeard t
-      let zero = NetworkAddress 0 (sockToHostAddress (SockAddrInet 0 0))
+      let zero = NetworkAddress 0 (inetHostAddress 0 0)
           ours = buildVersion net 0 0 zero zero 0
           facts = Facts {now = 0, best = genesisNode net, known = mempty}
-          model = newRemote net Set.empty AddrIPv4 True 0 0
-          predicted = mapMaybe sent (fst (predict facts (MVersion ours) model))
+          predicted = case newRemote net mempty AddrIPv4 True 0 0 of
+            Model.Remote model -> mapMaybe sent (fst (predict facts (MVersion ours) model))
           sent e = case e.action of
             P.Send m -> Just (msgType m)
             _ -> Nothing
@@ -337,7 +337,7 @@ peerTests impl = do
     startNode c 0 ["-whitelist=mempool@0.0.0.0/0"]
     _ <- mine c 0 1
     addr <- hostAddress c 0
-    let granted cfg = cfg {NC.permissions = Set.singleton PermMempool}
+    let granted cfg = cfg {NC.permissions = grants (Set.singleton PermMempool)}
     withTestNode net [addr] withConnection (granted . setTimeout 600) $ \t -> do
       p <- waitForPeer t
       judgeMessage p MMempool `shouldReturn` Allowed

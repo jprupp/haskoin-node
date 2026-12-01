@@ -129,8 +129,12 @@ module Haskoin.Node
 
     -- * Models of peers
     Judgement (..),
+    Punishment (..),
     judgementText,
     expectsReject,
+    Grants (..),
+    grants,
+    grantsFor,
     P.Permission (..),
     P.Permissions,
 
@@ -154,7 +158,7 @@ import Control.Monad (foldM)
 import Data.Functor ((<&>))
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (ColumnFamily, DB)
-import Haskoin
+import Haskoin hiding (Chain)
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Address (withConnection)
 import Haskoin.Node.Block
@@ -162,7 +166,15 @@ import Haskoin.Node.Chain
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer
-import Haskoin.Node.Peer.Remote (Judgement (..), expectsReject, judgementText)
+import Haskoin.Node.Peer.Remote
+  ( Grants (..),
+    Judgement (..),
+    Punishment (..),
+    expectsReject,
+    grants,
+    grantsFor,
+    judgementText,
+  )
 import Haskoin.Node.PeerMgr
 import Haskoin.Node.Router qualified as R
 import NQE
@@ -204,12 +216,13 @@ data NodeConfig = NodeConfig
     logger :: !Logger,
     -- | the permissions that the nodes of @peers@ grant this node with
     -- @-whitelist@ or @-whitebind@, such as
-    -- 'Haskoin.Network.Protocol.PermMempool' to ask for their
-    -- mempool. Nothing in the protocol tells a peer its permissions, so the
-    -- operator who set them up says them here. Every message to a peer is
-    -- judged by a model of its node first, which knows these permissions
+    -- @'grants' ('Data.Set.singleton' 'Haskoin.Network.Protocol.PermMempool')@
+    -- to ask for their mempool. Nothing in the protocol tells a peer its
+    -- permissions, so the operator who set them up says them here, for each
+    -- kind of node (t'Grants'). Every message to a peer is judged by a model
+    -- of its node first, which knows these permissions
     -- ("Haskoin.Node.Peer.Remote"). Peers that the node discovers grant none.
-    permissions :: !P.Permissions
+    permissions :: !Grants
   }
 
 -- | A running node, as given by 'withNode'. Use its fields to query and

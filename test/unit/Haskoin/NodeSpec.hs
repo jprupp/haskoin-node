@@ -22,13 +22,13 @@ import Data.ByteString.Base64 (decodeBase64Lenient)
 import Data.Default (def)
 import Data.Either (fromRight)
 import Data.List (find)
-import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Serialize (decode, get, put, runGet, runPut)
 import Data.Time.Clock (NominalDiffTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word8)
 import Database.RocksDB qualified as R
-import Haskoin
+import Haskoin hiding (Chain)
 import Haskoin.Node
 import Haskoin.Node.Address (peerHostAddress)
 import Haskoin.Node.Test (eventually)
@@ -145,8 +145,8 @@ spec = do
   let net = bchRegTest
   describe "peer manager on test network" $ do
     it "builds a version message with the given height and time" $ do
-      let local = NetworkAddress nodeNetwork (sockToHostAddress (SockAddrInet 0 0))
-          remote = NetworkAddress 0 (sockToHostAddress (SockAddrInet 8333 0x08080808))
+      let local = NetworkAddress nodeNetwork (inetHostAddress 0 0)
+          remote = NetworkAddress 0 (inetHostAddress 8333 0x08080808)
           v = buildVersion net 7 650000 local remote 1700000000
       v.version `shouldBe` 70012
       v.startHeight `shouldBe` 650000
@@ -185,7 +185,7 @@ spec = do
         waitForDisconnect nodeEvents p
         (.height) <$> chainGetBest testChain `shouldReturn` 0
     it "disconnects a peer that sends more than 1000 addresses" $ do
-      let na = NetworkAddress 0 (sockToHostAddress (SockAddrInet 8333 0x08080808))
+      let na = NetworkAddress 0 (inetHostAddress 8333 0x08080808)
           addrs = MAddr (Addr (replicate 1001 (0, na)))
       withTestNodeOpts
         (defOpts allBlocks) {react = reactWhenOnline [Right addrs]}
@@ -335,8 +335,8 @@ spec = do
       isRoutable (v6 (0xfe80, 0, 0, 0, 0, 0, 0, 1) 8333) `shouldBe` False
       isRoutable (v6 (0, 0, 0, 0, 0, 0xffff, 0x7f00, 1) 8333) `shouldBe` False
       isRoutable (v6 (0, 0, 0, 0, 0, 0xffff, 0x0808, 0x0808) 8333) `shouldBe` True
-      isRoutable (hostToSockAddr (sockToHostAddress (v4 127 0 0 1 8333)))
-        `shouldBe` False
+      isRoutable . hostToSockAddr <$> sockToHostAddress (v4 127 0 0 1 8333)
+        `shouldBe` Just False
   describe "chain database" $ do
     it "leaves the default column family alone when purging" $ do
       -- The same key in both families: the purge must delete it only from
@@ -355,7 +355,7 @@ v4At a p = SockAddrInet p (tupleToHostAddress a)
 
 -- | An address as a peer relays it in an addr message.
 relayed :: SockAddr -> (Word32, NetworkAddress)
-relayed sa = (0, NetworkAddress nodeNetwork (sockToHostAddress sa))
+relayed sa = (0, NetworkAddress nodeNetwork (fromMaybe (error "Not an IP address") (sockToHostAddress sa)))
 
 -- | Wait for the node to disconnect from this peer, failing after a while.
 waitForDisconnect :: Inbox NodeEvent -> Peer -> IO ()
@@ -387,7 +387,7 @@ reactWhenOnline extra = \case
 manyHeaders :: Network -> Int -> Message
 manyHeaders net n =
   MHeaders . Headers $
-    map (,VarInt 0) (appendBlocks net 0 net.genesisHeader n)
+    map (,VarInt 0) (fromMaybe (error "No nonce meets the target") (appendBlocks net 0 net.genesisHeader n))
 
 -- | The payload of the next unknown message that the node publishes.
 otherPayload :: Inbox NodeEvent -> IO ByteString
@@ -456,7 +456,7 @@ withTestNodeOpts opts net str f =
           logger = Logger {level = LevelError, source = "", push = \_ -> return ()},
           permissions = mempty
         }
-    anywhere = sockToHostAddress (SockAddrInet 0 0)
+    anywhere = inetHostAddress 0 0
     cfg = def {R.createIfMissing = True, R.errorIfExists = True}
     cols = [("node", def)]
 

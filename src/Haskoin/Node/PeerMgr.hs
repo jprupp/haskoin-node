@@ -127,19 +127,17 @@ import Control.Monad (forM_, void, when, (<=<))
 import Data.Function (on)
 import Data.List (find, sort)
 import Data.Maybe (fromMaybe)
-import Data.Set qualified as Set
 import Data.String.Conversions (cs)
 import Data.Time.Clock
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word32, Word64)
 import GHC.Records (HasField (..))
 import Haskoin
-import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Address (NetGroup, isRoutable, netGroup, peerHostAddress, seenAs, toHostService, toSockAddr)
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer
-import Haskoin.Node.Peer.Remote (newRemote)
+import Haskoin.Node.Peer.Remote (Grants, newRemote)
 import Haskoin.Node.PeerMgr.Addresses
 import Haskoin.Node.PeerMgr.Handshake
 import Haskoin.Node.PeerMgr.Lifecycle
@@ -180,9 +178,9 @@ data PeerMgrConfig = PeerMgrConfig
     bestBlock :: !(IO BlockNode),
     -- | the permissions that the nodes of @peers@ grant this node with
     -- @-whitelist@ or @-whitebind@. The model of each such peer judges the
-    -- messages sent to it with them ("Haskoin.Node.Peer.Remote"). Peers
-    -- found any other way grant none.
-    permissions :: !P.Permissions
+    -- messages sent to it with them ("Haskoin.Node.Peer.Remote"), from the
+    -- set of t'Grants' of its node. Peers found any other way grant none.
+    permissions :: !Grants
   }
 
 -- | Handle to a running peer manager. Obtain one with 'withPeerMgr', or from
@@ -603,7 +601,7 @@ connectPeer mgr sa = do
             (addrNet, local) = seenAs sa
             granted
               | source == Just Configured = mgr.config.permissions
-              | otherwise = Set.empty
+              | otherwise = mempty
             opened = floor (utcTimeToPOSIXSeconds now * 1000000)
             model = newRemote net granted addrNet local opened seed
             pc =

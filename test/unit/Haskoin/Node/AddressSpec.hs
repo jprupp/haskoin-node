@@ -8,7 +8,7 @@ import Data.ByteString.Char8 qualified as C
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Data.Word (Word16, Word8)
-import Haskoin (Network (..), btcRegTest, sockToHostAddress)
+import Haskoin (Network (..), btcRegTest, inetHostAddress, sockToHostAddress)
 import Haskoin.Node (Conduits (..), toHostService, toSockAddr)
 import Haskoin.Node.Address (NetGroup (..), isRoutable, netGroup, peerHostAddress, withConnection)
 import Network.Socket
@@ -105,8 +105,8 @@ spec = do
       netGroup (SockAddrUnix "/run/node/p2p.sock") `shouldBe` LocalGroup
 
     it "gives the zero address of a Unix socket for the version message" $ do
-      peerHostAddress (SockAddrUnix "/run/node/p2p.sock") `shouldBe` sockToHostAddress (SockAddrInet 0 0)
-      peerHostAddress (v4 (45, 1, 2, 3)) `shouldBe` sockToHostAddress (v4 (45, 1, 2, 3))
+      peerHostAddress (SockAddrUnix "/run/node/p2p.sock") `shouldBe` inetHostAddress 0 0
+      Just (peerHostAddress (v4 (45, 1, 2, 3))) `shouldBe` sockToHostAddress (v4 (45, 1, 2, 3))
 
     it "opens a connection to a Unix socket, which carries bytes both ways" $
       withSystemTempDirectory "haskoin-node-unix" $ \dir -> do

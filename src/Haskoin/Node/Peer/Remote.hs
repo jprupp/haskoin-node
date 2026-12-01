@@ -60,6 +60,31 @@
 -- time of the facts: the clamp is part of the transition, and so of the one
 -- transaction that judges and commits a message.
 --
+-- = One code base for both nodes
+--
+-- The machines of haskoin-core name their node in their types: a
+-- @'P.Machine' n@ steps a @'P.Connection' n@ with an @'P.Env' n@, and
+-- gives @'P.Effect' n@, where @n@ is @'P.Core@ or @'P.Bchn@. A constructor
+-- that only one node has, such as the ban score of Bitcoin Cash Node, exists
+-- only at its type. haskoin-node learns its network when it runs, from its
+-- configuration, so it cannot fix @n@ in its own types.
+--
+-- The node is hidden at the edge. A t'Model' is typed for its node, and
+-- every step of the machine happens inside it, where the types keep the
+-- rules, the state and the environment of one node together. A t'Remote'
+-- holds a model of either node, and is what the rest of haskoin-node keeps
+-- for a peer: 'newRemote' picks the node from the network, and 'judge'
+-- gives a t'Judgement', which names no node. Nothing outside this module
+-- needs to know which node it talks to.
+--
+-- The alternative was to carry the node as a type parameter through
+-- t'Haskoin.Node.Peer.Peer', the peer manager and the node, so that a
+-- program would pick it once, at the top. That would put a parameter on
+-- every public type of the package for the sake of one module, and a
+-- program that reads its network from the command line would still need
+-- the existential, only further up. A cast between the two nodes was never
+-- an option: the types exist to make it impossible.
+--
 -- = Why not a list of rules here
 --
 -- haskoin-node used to know such rules one at a time, written where they were
@@ -69,10 +94,11 @@
 -- version of haskoin-core.
 module Haskoin.Node.Peer.Remote
   ( -- * The model of a connection
-    Remote,
+    Remote (..),
+    Model,
     newRemote,
-    remoteSetup,
-    remoteConnection,
+    modelSetup,
+    modelConnection,
     learnVersion,
     learnedVersion,
     remoteClock,
@@ -80,9 +106,15 @@ module Haskoin.Node.Peer.Remote
     -- * Judging messages
     Facts (..),
     Judgement (..),
+    Punishment (..),
     judge,
     predict,
     judgementText,
+
+    -- * What the node grants
+    Grants (..),
+    grants,
+    grantsFor,
 
     -- * What the node answers
     expectsReject,
@@ -93,40 +125,84 @@ import Data.Bits ((.&.))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe)
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Int (Int64)
 import Data.Word (Word64)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Network.Protocol.BitcoinCashNode qualified as BCHN
 import Haskoin.Network.Protocol.BitcoinCore qualified as Core
 
--- | The model of the node at the other end of one connection.
-data Remote = Remote
+-- | The model of the node at the other end of one connection, of either
+-- node: what haskoin-node keeps for a peer. Match on it to reach the
+-- t'Model', whose type names the node.
+data Remote where
+  Remote :: !(Model n) -> Remote
+
+-- | The model of one connection to a node of kind @n@, @'P.Core@ or
+-- @'P.Bchn@: the machine of the node, and the connection as it sees it.
+data Model (n :: P.Node) = Model
   { -- | the rules of the node, with its options
-    machine :: !P.Machine,
+    machine :: !(P.Machine n),
     -- | the connection as the node sees it
-    setup :: !P.Setup,
+    setup :: !(P.Setup n),
     -- | the version of the node, once it arrived
     version :: !(Maybe Version),
     -- | the messages sent before the version of the node arrived, newest
     -- first, with the facts they were judged with, to run again with the
     -- options that the version gives
-    replay :: ![(P.Env, Message)],
+    replay :: ![(P.Env n, Message)],
     -- | the state of the machine
-    connection :: !P.Connection,
+    connection :: !(P.Connection n),
     -- | the latest time that the machine has seen, which no later judgement
     -- goes below
     clock :: !P.Micros
   }
 
--- | A model for a connection to a node of this network. This node opened
--- the connection, so it is an inbound peer of the node.
+-- | The permissions that the node at the other end grants this node with
+-- @-whitelist@ or @-whitebind@, as the operator configures them, for each
+-- kind of node.
+--
+-- haskoin-core types a permission for its node: @PermDownload@ exists only
+-- for Bitcoin Core. The configuration of haskoin-node is written before the
+-- network is known to the types, so it holds a set for each node, and the
+-- model of a connection takes the one of its node ('grantsFor'). 'grants'
+-- writes the common case, permissions that both nodes have, once; 'mempty'
+-- grants nothing.
+data Grants = Grants
+  { -- | what a Bitcoin Core node grants
+    core :: !(P.Permissions 'P.Core),
+    -- | what a Bitcoin Cash Node grants
+    bchn :: !(P.Permissions 'P.Bchn)
+  }
+  deriving (Eq, Show)
+
+instance Semigroup Grants where
+  a <> b = Grants {core = a.core <> b.core, bchn = a.bchn <> b.bchn}
+
+instance Monoid Grants where
+  mempty = Grants {core = mempty, bchn = mempty}
+
+-- | The same permissions from either node, such as
+-- @grants ('Set.fromList' ['P.PermMempool', 'P.PermNoBan'])@. Only a
+-- permission that both nodes have can be written here.
+grants :: (forall n. P.Permissions n) -> Grants
+grants ps = Grants {core = ps, bchn = ps}
+
+-- | The permissions that the node of a machine grants.
+grantsFor :: P.Machine n -> Grants -> P.Permissions n
+grantsFor m g = case m of
+  P.BitcoinCore _ -> g.core
+  P.BitcoinCashNode _ -> g.bchn
+
+-- | A model for a connection to a node of this network: Bitcoin Cash Node
+-- on a Bitcoin Cash network, Bitcoin Core otherwise. This node opened the
+-- connection, so it is an inbound peer of the node.
 newRemote ::
   Network ->
   -- | the permissions that the node grants this node, as configured
-  P.Permissions ->
+  Grants ->
   -- | the address network of the connection, as the node sees it
   AddressNetwork ->
   -- | whether the node sees this node at a local address, as over a Unix
@@ -138,20 +214,25 @@ newRemote ::
   Word64 ->
   Remote
 newRemote net perms addrNet local opened seed =
-  Remote
-    { machine = m,
-      setup = s,
-      version = Nothing,
-      replay = [],
-      connection = P.start m s,
-      clock = opened
-    }
+  case P.machine net of
+    P.SomeMachine m -> Remote (newModel m)
   where
-    m = P.machine net
-    s =
+    newModel :: P.Machine n -> Model n
+    newModel m =
+      let s = setupFor m (grantsFor m perms)
+       in Model
+            { machine = m,
+              setup = s,
+              version = Nothing,
+              replay = [],
+              connection = P.start m s,
+              clock = opened
+            }
+    setupFor :: P.Machine n -> P.Permissions n -> P.Setup n
+    setupFor _ ps =
       P.Setup
         { connectionType = P.Inbound,
-          permissions = perms,
+          permissions = ps,
           peerNetwork = addrNet,
           peerIsLocal = local,
           transport = P.TransportV1,
@@ -160,24 +241,24 @@ newRemote net perms addrNet local opened seed =
         }
 
 -- | The setup of the connection that the model runs.
-remoteSetup :: Remote -> P.Setup
-remoteSetup r = r.setup
+modelSetup :: Model n -> P.Setup n
+modelSetup r = r.setup
 
 -- | The state of the machine, to inspect with the functions of
 -- "Haskoin.Network.Protocol.BitcoinCore" and
 -- "Haskoin.Network.Protocol.BitcoinCashNode".
-remoteConnection :: Remote -> P.Connection
-remoteConnection r = r.connection
+modelConnection :: Model n -> P.Connection n
+modelConnection r = r.connection
 
 -- | The latest time that the machine has seen, in microseconds: the time
 -- the connection opened, or the latest time of the facts of a message judged
 -- since. Every judgement takes the later of this and the time of its facts.
 remoteClock :: Remote -> P.Micros
-remoteClock r = r.clock
+remoteClock (Remote r) = r.clock
 
 -- | The version message of the node, once 'learnVersion' has seen it.
 learnedVersion :: Remote -> Maybe Version
-learnedVersion r = r.version
+learnedVersion (Remote r) = r.version
 
 -- | Take the options of the node from its version message, and run the
 -- messages sent so far again with them. Only the first version counts: a
@@ -188,17 +269,20 @@ learnedVersion r = r.version
 -- (@NODE_NETWORK_LIMITED@ without @NODE_NETWORK@), and its relay flag, which
 -- a node in blocks-only mode clears.
 learnVersion :: Version -> Remote -> Remote
-learnVersion v r
-  | Just _ <- r.version = r
-  | otherwise =
-      let m = adjust r.machine
-          again c (e, out) = fst (P.step e c (P.Receive out))
-          c' = foldl again (P.start m r.setup) (reverse r.replay)
-       in r {machine = m, version = Just v, replay = [], connection = c'}
+learnVersion v (Remote r0) = Remote (learn r0)
   where
+    learn :: Model n -> Model n
+    learn r
+      | Just _ <- r.version = r
+      | otherwise =
+          let m = adjust r.machine
+              again c (e, out) = fst (P.step e c (P.Receive out))
+              c' = foldl again (P.start m r.setup) (reverse r.replay)
+           in r {machine = m, version = Just v, replay = [], connection = c'}
     bloom = v.services .&. nodeBloom /= 0
     pruned = v.services .&. nodeNetwork == 0 && v.services .&. nodeNetworkLimited /= 0
     blocksOnly = not v.relay
+    adjust :: P.Machine n -> P.Machine n
     adjust = \case
       P.BitcoinCore o ->
         P.BitcoinCore
@@ -224,7 +308,23 @@ data Judgement
     Unanswered !P.Cite
   | -- | the node would punish this node for it, or close the connection:
     -- what it would do, and why
-    Refused !P.Action !P.Cite
+    Refused !Punishment !P.Cite
+  deriving (Eq, Show)
+
+-- | What the node would do to this node for a message: the actions of
+-- 'P.Action' that a judgement refuses for, of either node. A judgement names
+-- no node, so that the rest of haskoin-node, and its events, need not know
+-- which node a peer runs.
+data Punishment
+  = -- | add this much to the ban score of this node (Bitcoin Cash Node
+    -- only)
+    BanScore !Int
+  | -- | discourage this node, and close the connection
+    Discouraged
+  | -- | ban the address of this node for so many seconds
+    Banned !Int64
+  | -- | close the connection, for this reason
+    Disconnects !P.DisconnectReason
   deriving (Eq, Show)
 
 -- | Judge a message before it is sent, and give the model as it is after the
@@ -239,16 +339,17 @@ data Judgement
 -- A message is 'Unanswered' when the node only drops it: no message goes
 -- back, and nothing else happens.
 judge :: Facts -> Message -> Remote -> (Judgement, Remote)
-judge facts out r = let (effects, r') = predict facts out r in (classify effects, r')
+judge facts out (Remote r) = let (effects, r') = predict facts out r in (classify effects, Remote r')
 
 -- | What the node would do with a message, effect by effect, and the model
 -- as it is after the node got it: what 'judge' decides from. The tests use
--- it to compare the model with a running node.
+-- it to compare the model with a running node. It takes the t'Model' inside
+-- a t'Remote', since the effects name the node.
 --
 -- The machine sees the later of the time of the facts and 'remoteClock', and
 -- the model keeps it as its clock, so that the time the machine sees never
 -- goes back, whatever order the threads that read the clock commit in.
-predict :: Facts -> Message -> Remote -> ([P.Effect], Remote)
+predict :: Facts -> Message -> Model n -> ([P.Effect n], Model n)
 predict facts out r =
   (effects, r {connection = c, replay = replay', clock = t})
   where
@@ -259,10 +360,10 @@ predict facts out r =
       Nothing -> (env, out) : r.replay
       Just _ -> []
 
-classify :: [P.Effect] -> Judgement
+classify :: [P.Effect n] -> Judgement
 classify effects =
   case mapMaybe punished effects of
-    e : _ -> Refused e.action e.because
+    (p, e) : _ -> Refused p e.because
     []
       | any (sends . (.action)) effects -> Allowed
       | e : _ <- filter ((== P.Ignore) . (.action)) effects,
@@ -270,11 +371,15 @@ classify effects =
           Unanswered e.because
       | otherwise -> Allowed
   where
-    punished e = case e.action of
-      P.Misbehave n | n > 0 -> Just e
-      P.Discourage -> Just e
-      P.Ban _ -> Just e
-      P.Disconnect why | why `elem` [P.ProtocolViolation, P.Misbehaviour, P.Unsuitable] -> Just e
+    punished e = (,e) <$> punishment e.action
+    punishment :: P.Action n -> Maybe Punishment
+    punishment = \case
+      P.Misbehave n | n > 0 -> Just (BanScore n)
+      P.Discourage -> Just Discouraged
+      P.Ban s -> Just (Banned s)
+      P.Disconnect why
+        | why `elem` [P.ProtocolViolation, P.Misbehaviour, P.Unsuitable] ->
+            Just (Disconnects why)
       _ -> Nothing
     sends = \case
       P.Send _ -> True
@@ -289,11 +394,10 @@ judgementText = \case
   where
     citeText c = c.reason <> " (" <> T.pack c.file <> ":" <> T.pack (show c.line) <> ")"
     actionText = \case
-      P.Misbehave n -> "add " <> T.pack (show n) <> " to the ban score of this node"
-      P.Discourage -> "discourage this node"
-      P.Ban s -> "ban this node for " <> T.pack (show s) <> " seconds"
-      P.Disconnect why -> "disconnect (" <> T.pack (show why) <> ")"
-      other -> T.pack (show other)
+      BanScore n -> "add " <> T.pack (show n) <> " to the ban score of this node"
+      Discouraged -> "discourage this node"
+      Banned s -> "ban this node for " <> T.pack (show s) <> " seconds"
+      Disconnects why -> "disconnect (" <> T.pack (show why) <> ")"
 
 -- | The environment of the machine, from what this node knows. The node is
 -- out of initial block download, its tip is this node's best header, and it
@@ -301,7 +405,7 @@ judgementText = \case
 -- knows has its height and time; another one is taken to be at the tip. The
 -- content of a block is never needed to judge a request for it, so the
 -- genesis block stands in for every block.
-factsEnv :: Network -> Facts -> P.Env
+factsEnv :: Network -> Facts -> P.Env n
 factsEnv net facts =
   (P.defaultEnv tip (genesisBlock net) facts.now)
     { P.initialBlockDownload = False,
@@ -336,19 +440,23 @@ factsEnv net facts =
 -- connection is opened with this version message, its handshake completed,
 -- and a transaction that the mempool refuses by policy is sent.
 expectsReject :: Network -> Version -> Bool
-expectsReject net ours =
-  any isReject (snd (P.step refusing handshaken (P.Receive (MTx net.genesisTx))))
+expectsReject net ours = case newRemote net mempty AddrIPv4 False 1 0 of
+  Remote r -> rejects r
   where
+    rejects :: Model n -> Bool
+    rejects r =
+      let refusing = env {P.checkTx = const (P.TxPolicyReject "policy")}
+          handshaken =
+            foldl
+              (\c out -> fst (P.step env c (P.Receive out)))
+              (modelConnection r)
+              [MVersion ours, MVerAck]
+       in any isReject (snd (P.step refusing handshaken (P.Receive (MTx net.genesisTx))))
     best = genesisNode net
     facts = Facts {now = 1, best = best, known = Map.empty}
+    env :: P.Env n
     env = factsEnv net facts
-    refusing = env {P.checkTx = const (P.TxPolicyReject "policy")}
-    remote = newRemote net Set.empty AddrIPv4 False 1 0
-    handshaken =
-      foldl
-        (\c out -> fst (P.step env c (P.Receive out)))
-        (remoteConnection remote)
-        [MVersion ours, MVerAck]
+    isReject :: P.Effect n -> Bool
     isReject e = case e.action of
       P.Send (MReject _) -> True
       _ -> False

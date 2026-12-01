@@ -69,7 +69,6 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (elemIndex)
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Serialize (decode, encode, runGet, runPut)
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -164,7 +163,7 @@ mkBlocks net tag parent t0 n = go parent 0
       | otherwise =
           let tx = coinbaseTx tag i
               h =
-                mineBlock net 0 $
+                fromMaybe (error "No nonce meets the target") . mineBlock net 0 $
                   BlockHeader
                     { version = 0x20000000,
                       prev = headerHash p,
@@ -345,7 +344,7 @@ remoteReceiveMatch s what r f = within s what go
         Just m -> maybe go return (f m)
 
 zeroAddress :: Word64 -> NetworkAddress
-zeroAddress srv = NetworkAddress srv (sockToHostAddress (SockAddrInet 0 0))
+zeroAddress srv = NetworkAddress srv (inetHostAddress 0 0)
 
 -- | Services that a full node of the network offers, as Bitcoin Core does:
 -- the full chain, and witness data on a network with SegWit.
@@ -433,7 +432,7 @@ withTestNode net peers connect modify f =
                     maxPeerLife = 48 * 3600,
                     connect = connect,
                     logger = logger,
-                    permissions = Set.empty
+                    permissions = mempty
                   }
           withNode (modify cfg) $ \n ->
             f TestNode {node = n, events = sub, net = net}
@@ -470,11 +469,11 @@ waitForBest s t f = do
 testRemote :: Network -> Model.Remote
 testRemote net =
   Model.learnVersion theirs $
-    foldl sendOne (Model.newRemote net Set.empty AddrIPv4 True 0 0) [MVersion ours, MVerAck]
+    foldl sendOne (Model.newRemote net mempty AddrIPv4 True 0 0) [MVersion ours, MVerAck]
   where
     facts = Model.Facts {now = 0, best = genesisNode net, known = mempty}
     sendOne r m = snd (Model.judge facts m r)
-    zero = NetworkAddress 0 (sockToHostAddress (SockAddrInet 0 0))
+    zero = NetworkAddress 0 (inetHostAddress 0 0)
     ours = buildVersion net 1 0 zero zero 0
     theirs = (buildVersion net 2 0 zero zero 0) {services = nodeNetwork .|. nodeWitness, relay = True}
 

@@ -110,7 +110,7 @@ import Data.Text (Text)
 import Data.Time.Clock
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Database.RocksDB (ColumnFamily, DB)
-import Haskoin
+import Haskoin hiding (Chain)
 import Haskoin.Node.Chain.Database (ChainDB (..), initChainDB, runHeaders)
 import Haskoin.Node.Chain.Sync
 import Haskoin.Node.Logger
@@ -399,19 +399,30 @@ requestHeaders ch p after = do
 
 -- | Send a peer a request for the headers after the given block, and record
 -- it as in flight.
+--
+-- The locator walks down the stored headers, and fails only when the store
+-- lacks an ancestor of a stored block, which a store that only
+-- 'connectBlocks' writes never does. The request then cannot be made: the
+-- failure is logged as an error, and the peer is let go as one that sent
+-- bad headers is ('misbehaving'), so that the node goes on with the others
+-- rather than stop.
 sendGetHeaders :: Chain -> UTCTime -> Peer -> BlockNode -> IO ()
-sendGetHeaders ch now p bn = do
-  update ch (askHeaders now p)
-  loc <- withDB ch (blockLocator bn)
-  logDebug
-    ch.config.logger
-    ( "Requesting headers after height "
-        <> cs (show bn.height)
-        <> " from peer "
-        <> p.label
-    )
-  MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero}
-    `sendMessage` p
+sendGetHeaders ch now p bn =
+  withDB ch (blockLocator bn) >>= \case
+    Left e -> do
+      logError ch.config.logger ("No block locator at height " <> cs (show bn.height) <> ": " <> cs e)
+      misbehaving ch p "no block locator to ask for headers"
+    Right loc -> do
+      update ch (askHeaders now p)
+      logDebug
+        ch.config.logger
+        ( "Requesting headers after height "
+            <> cs (show bn.height)
+            <> " from peer "
+            <> p.label
+        )
+      MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero}
+        `sendMessage` p
   where
     zero = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -538,9 +549,10 @@ chainGetParents ch height = go []
             Just p -> go (p : acc) p
 
 -- | Get last common block from chain process: the most recent block that is an
--- ancestor of both nodes.
+-- ancestor of both nodes. 'Nothing' when the store lacks an ancestor of one of
+-- them, which a store that only the chain process writes never does.
 chainGetSplitBlock ::
-  Chain -> BlockNode -> BlockNode -> IO BlockNode
+  Chain -> BlockNode -> BlockNode -> IO (Maybe BlockNode)
 chainGetSplitBlock ch l r = withDB ch (splitPoint l r)
 
 -- | Notify chain that a new peer is connected. It is queued to be asked for
