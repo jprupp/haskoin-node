@@ -511,8 +511,8 @@ withNode cfg action =
           addrStore =
             let store = ChainDB {db = cfg.db, cf = cfg.cf}
              in AddrStore
-                  { loadPeers = loadBlob store PeersDat,
-                    savePeers = saveBlob store PeersDat,
+                  { loadPeersDat = loadBlob store PeersDat,
+                    savePeersDat = saveBlob store PeersDat,
                     loadAnchors = loadBlob store AnchorsDat,
                     saveAnchors = saveBlob store AnchorsDat
                   },

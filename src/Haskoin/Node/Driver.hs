@@ -79,7 +79,7 @@
 -- A machine models one peer; what spans peers it hands over (@Hand@). On
 -- Bitcoin Core the transaction announcements, and the transactions and
 -- @notfound@ that answer a request, go to a memory shared by the
--- connections ('Shared'): the first connection whose peer announces a
+-- connections (@Shared@): the first connection whose peer announces a
 -- transaction that the application lacks asks for it, and a @notfound@
 -- lets the next announcement ask another peer. The machine of Bitcoin Cash
 -- Node asks by itself, as that node does. The addresses that a machine

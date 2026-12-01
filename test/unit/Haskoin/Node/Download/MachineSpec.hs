@@ -664,7 +664,8 @@ compactSpec = do
     flightsOf (hashOf 15) d3 `shouldBe` [1, 2, 3]
   it "keeps an outbound peer among the high-bandwidth peers when an inbound one comes" $ do
     let inbound = hbPeer {outbound = False}
-        d0 = fst (feed 0 (concat [[Connected p inbound, Availability p (Avail 10 10 True)] | p <- [5, 6, 7]]) connected)
+        joined = concat [[Connected p inbound, Availability p (Avail 10 10 True)] | p <- [5, 6, 7]]
+        d0 = fst (feed 0 joined connected)
         deliver d (p, ht) =
           let e1 = fst (step 0 (NewChain (ht - 1) [hashOf ht]) d)
               e2 = fst (step 0 (Received p (hashOf ht) (Just ht) 100 ht) e1)

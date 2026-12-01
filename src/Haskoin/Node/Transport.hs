@@ -8,7 +8,7 @@
 --
 -- The encrypted transport of BIP 324 in front of a connection.
 --
--- The node knows a connection as two streams of bytes ('Conduits'), and
+-- The node knows a connection as two streams of bytes (@Conduits@), and
 -- frames messages of the first transport on them. A transport is something
 -- that turns one such pair into another: 'v2Connection' puts the machine of
 -- haskoin-core ("Haskoin.Network.Transport", @V2Transport@ of Bitcoin Core
@@ -24,7 +24,7 @@
 -- * __Initiator__, on a connection that the node opens: it sends its key
 --   and garbage at once, as Bitcoin Core does. A peer that speaks only the
 --   first transport hangs up without a byte; the transport then says so
---   ('T.shouldReconnectV1') and the caller is told, so that the next
+--   (@shouldReconnectV1@ of "Haskoin.Network.Transport") and the caller is told, so that the next
 --   connection to that address uses the first transport, as Bitcoin Core
 --   connects again with it.
 -- * __Responder__, on a connection that a peer opens: the machine reads the

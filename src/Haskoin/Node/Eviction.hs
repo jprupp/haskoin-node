@@ -54,7 +54,7 @@
 --   one, so every value has the counts that 'connectionLimits' gives.
 --
 -- What the types cannot say, such as which peers are protected, the
--- properties of "Haskoin.Node.EvictionSpec" state; @docs\/invariants.md@
+-- properties of @Haskoin.Node.EvictionSpec@ state; @docs\/invariants.md@
 -- lists them.
 module Haskoin.Node.Eviction
   ( -- * Candidates

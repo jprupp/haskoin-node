@@ -9,11 +9,11 @@
 --
 -- haskoin-core makes and rebuilds compact blocks
 -- ("Haskoin.Network.CompactBlock": 'compactBlock', 'rebuild', 'fill', the
--- short ids, and SipHash-2-4 in "Haskoin.Crypto.SipHash"); the node used to
+-- short ids, and SipHash-2-4 in @Haskoin.Crypto.SipHash@); the node used to
 -- carry copies of them, and now calls the library. What is left here is the
 -- type that says a number is a short id: six bytes, so below 2^48. The
 -- messages hold plain 'Word64's, which is what the reference nodes put on
--- the wire; a 'ShortId' is for code of the node that wants the bound in the
+-- the wire; a t'ShortId' is for code of the node that wants the bound in the
 -- type ('toShortId' checks it, 'shortIdOf' makes one that keeps it).
 module Haskoin.Node.Compact
   ( ShortId,

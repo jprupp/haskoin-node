@@ -18,10 +18,16 @@ that part is ported function by function and tested with their own tests.
 
 ### It connects to peers
 
-As before: it finds peers from the DNS seeds, from the addresses that peers
-relay and from the configuration, connects to up to `maxPeers` of them,
-syncs the headers from them, and fetches blocks and transactions from them
-when the application asks.
+It finds peers from the DNS seeds, from the addresses that peers relay and
+from the configuration. The addresses it finds are kept by the address
+manager of the reference node, which also chooses each connection that the
+node opens by itself (`Haskoin.Node.PeerMgr.AddrMan`); the configured peers
+are kept apart and always tried first. It syncs the headers from its peers
+by the rules of the reference node (`Haskoin.Node.Chain.Receive`), with the
+two passes of Bitcoin Core against a chain of too little work, and, when
+the program runs the block download (`Haskoin.Node.Download`), fetches the
+blocks from all of them at once. On Bitcoin it speaks the encrypted
+transport of BIP 324 with the peers that do (`v2Transport`).
 
 ### It accepts connections
 
@@ -103,6 +109,16 @@ memory behind it:
 - neither banned the node, and neither wrote in its log that the node
   misbehaved.
 
+And the whole node, against each of them (`Haskoin.Node.Download.RegtestSpec`,
+"Interop with"): it synced a chain of 120 blocks from node 0 through the
+header sync and the block download at the tip, served it to node 1, which
+knew only this node, and passed on three blocks found after, each with a
+transaction. On Bitcoin both connections were encrypted (`getpeerinfo` says
+`v2`), and the three blocks came as compact blocks on the connection that
+the node opened and were rebuilt from its mempool, asking for what it
+lacked; on Bitcoin Cash too. Neither real node banned it or logged that it
+misbehaved, and the node logged no misbehaviour of theirs.
+
 ## What the node does not do yet
 
 - **The headers of the connections it opens are synced apart.** The chain
@@ -129,11 +145,6 @@ memory behind it:
   I2P or CJDNS peer, resolves the DNS seeds itself on each reload, and has
   no fixed seeds. The two peers that an address is passed on to are drawn
   at random, where the nodes choose them by a hash that changes daily.
-- **Five announced blocks at a time.** The machine of Bitcoin Core in
-  haskoin-core fetches at most five blocks that a peer announces at once;
-  the machine of Bitcoin Cash Node leaves the choice of the peer to the block
-  download. Until the node has one, an application fetches what is past
-  that.
 - **The encrypted transport (BIP 324) is not authenticated by anything
   more than the reference node does.** With `v2Transport` on Bitcoin the
   node runs the transport of haskoin-core in front of each connection

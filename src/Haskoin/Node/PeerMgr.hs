@@ -266,8 +266,8 @@ data BanStore = BanStore
 -- the bytes of @peers.dat@ and of @anchors.dat@ of the reference nodes.
 -- "Haskoin.Node" keeps them in the database of the headers.
 data AddrStore = AddrStore
-  { loadPeers :: IO (Maybe ByteString),
-    savePeers :: ByteString -> IO (),
+  { loadPeersDat :: IO (Maybe ByteString),
+    savePeersDat :: ByteString -> IO (),
     loadAnchors :: IO (Maybe ByteString),
     saveAnchors :: ByteString -> IO ()
   }
@@ -276,8 +276,8 @@ data AddrStore = AddrStore
 noAddrStore :: AddrStore
 noAddrStore =
   AddrStore
-    { loadPeers = return Nothing,
-      savePeers = const (return ()),
+    { loadPeersDat = return Nothing,
+      savePeersDat = const (return ()),
       loadAnchors = return Nothing,
       saveAnchors = const (return ())
     }
@@ -473,7 +473,7 @@ withPeerMgr cfg action = do
     discouraged <- newTVarIO Set.empty
     kept <- cfg.bans.load
     banned <- newTVarIO (Map.fromList [(h, posixSecondsToUTCTime (fromIntegral t)) | (h, t) <- kept])
-    savedPeers <- cfg.addrStore.loadPeers
+    savedPeers <- cfg.addrStore.loadPeersDat
     savedAnchors <- cfg.addrStore.loadAnchors
     started <- nowMicros
     book <- newAddrBook cfg.net started savedPeers savedAnchors
@@ -746,7 +746,7 @@ logConnectedPeers mgr = do
 -- Configured peers come first, from the book of the configuration. Then, if
 -- discovery is on and a slot is free that no configured peer is waiting for
 -- ('othersFit'), the address manager decides, as the loop of the reference
--- node does ('AO.nextConnection'): a full-relay or block-relay-only peer, a
+-- node does ('Haskoin.Network.AddrMan.Outbound.nextConnection'): a full-relay or block-relay-only peer, a
 -- feeler, an anchor, at most one of each group.
 getNewPeer :: PeerMgr -> IO (Maybe (SockAddr, Maybe (AO.ConnectionType, Bool)))
 getNewPeer mgr = do
@@ -814,7 +814,7 @@ nowMicros = floor . (* 1000000) . utcTimeToPOSIXSeconds <$> getCurrentTime
 saveBook :: PeerMgr -> IO ()
 saveBook mgr = do
   bytes <- peersDat mgr.book
-  mgr.config.addrStore.savePeers bytes
+  mgr.config.addrStore.savePeersDat bytes
   ops <- getPeers mgr
   now <- (`div` 1000000) <$> nowMicros
   let anchors =

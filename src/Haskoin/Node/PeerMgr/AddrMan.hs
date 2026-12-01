@@ -179,7 +179,7 @@ addSeeds b now seed sas = do
       modifyTVar' b.man $ snd . AM.add now addrs src 0
 
 -- | The answer to a @getaddr@: at most 1000 addresses, at most 23 percent
--- of those known, the same answer for about a day ('AO.getAddresses'). The
+-- of those known, the same answer for about a day ('Haskoin.Network.AddrMan.Outbound.getAddresses'). The
 -- time is in microseconds.
 giveAddresses :: AddrBook -> Int64 -> IO [NetworkAddressV2]
 giveAddresses b now = atomically $ do
@@ -192,7 +192,7 @@ giveAddresses b now = atomically $ do
   writeTVar b.out st {AO.gen = g'}
   return (map AA.toNetworkAddressV2' as)
 
--- | One turn of the loop that opens connections ('AO.nextConnection'),
+-- | One turn of the loop that opens connections ('Haskoin.Network.AddrMan.Outbound.nextConnection'),
 -- with the outbound connections there are. The time is in microseconds.
 nextOutbound :: AddrBook -> AO.OutboundConfig -> Int64 -> [AO.Peer] -> IO AO.Decision
 nextOutbound b cfg now peers = atomically $ do
