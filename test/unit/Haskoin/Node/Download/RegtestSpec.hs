@@ -30,7 +30,13 @@ import Control.Concurrent.Async (withAsync)
 import NQE (withPublisher, withSubscription)
 import System.Log.FastLogger (fromLogStr)
 import Regtest.Podman
+import Regtest.Bulk (writeBulkChain)
+import System.CPUTime (getCPUTime)
 import System.Environment (lookupEnv)
+import System.FilePath ((</>))
+import System.IO.Temp (withTempDirectory)
+import Numeric (showFFloat)
+import Text.Read (readMaybe)
 import System.IO (hFlush, stdout)
 import Test.Hspec
 
@@ -42,6 +48,7 @@ spec = do
     Left why -> describe "Regtest download" $ it "runs the nodes in Podman" $ pendingWith why
     Right () -> forM_ [BitcoinCore, BitcoinCashNode] $ \impl -> do
       describe ("Download from " <> implName impl) (downloadTests impl)
+      describe ("Bulk download measured from " <> implName impl) (measureTests impl)
       describe ("Interop with " <> implName impl) (interopTests impl)
 
 -- | The height of the chain that the tests mine.
@@ -198,34 +205,6 @@ downloadTests impl = do
           st <- downloadStats dl
           report impl ("tip mode: " <> show st.rebuilt <> " blocks rebuilt from compact blocks")
           st.rebuilt `shouldSatisfy` (> 0)
-  it "measures the download with one, two and three peers" $
-    withChainOfThree impl $ \c -> do
-      addrs <- mapM (hostAddress c) [0, 1, 2]
-      forM_ [1, 2, 3] $ \k -> do
-        stored <- newTVarIO (0 :: Int, 0 :: Int)
-        mem <- newMemory net
-        let keep _ b = atomically (modifyTVar' stored (\(n, s) -> (n + 1, s + B.length (encode b))))
-        withDownloadNode net (take k addrs) (memoryApplication mem) keep (params net) Bulk $ \t _ -> do
-          -- the headers first, so that the time is that of the blocks
-          _ <- waitForBest 120 t ((>= fromIntegral chainLength) . (.height))
-          start <- getCurrentTime
-          waitUntil 300 "every block" ((>= chainLength) . fst <$> readTVarIO stored)
-          end <- getCurrentTime
-          (_, bytes) <- readTVarIO stored
-          let secs = realToFrac (diffUTCTime end start) :: Double
-          report impl $
-            unwords
-              [ show k,
-                "peer(s):",
-                show (round (fromIntegral chainLength / secs) :: Int),
-                "blocks/s,",
-                show (fromIntegral bytes / secs / 1e6),
-                "MB/s,",
-                show bytes,
-                "bytes in",
-                show secs,
-                "s"
-              ]
 
 -- | The whole node against a real one of each network: it syncs a chain
 -- from node 0 through the header sync of the reference node and the block
@@ -312,6 +291,82 @@ interopTests impl = do
             ws <- readTVarIO warnings
             filter (\w -> any (`isInfixOf` w) ["misbehaved", "Banning", "Discouraging"]) ws `shouldBe` []
 
+-- | What a measurement downloads: so many full blocks, of so many kB, from
+-- one peer, then two, up to so many. @HASKOIN_NODE_MEASURE=FULL:KB:PEERS@
+-- sets them; the default is small enough for every run of the suite. Each
+-- container runs three nodes, so more peers take more containers.
+measureSize :: IO (Int, Int, Int)
+measureSize =
+  lookupEnv "HASKOIN_NODE_MEASURE" >>= \case
+    Just s | [(f, ':' : r1)] <- reads s, [(kb, ':' : r2)] <- reads r1, [(k, "")] <- reads r2 -> return (f, kb, k)
+    _ -> return (500, 50, 3)
+
+-- | The download of a chain of full blocks ("Regtest.Bulk"), imported by
+-- every node, timed with one peer, then two, and so on: blocks and bytes a
+-- second, and the CPU time of this process for each block, which depends
+-- less than the time on what else the machine runs.
+measureTests :: Impl -> Spec
+measureTests impl = do
+  let net = implNet impl
+  it "measures a bulk download of full blocks with more and more peers" $ do
+    (full, kb, most) <- measureSize
+    dir <- fromMaybe ".stack-work" <$> lookupEnv "HASKOIN_NODE_MEASURE_DIR"
+    withTempDirectory dir "bulk" $ \tmp -> do
+      let file = tmp </> "chain.dat"
+      end <- subtract 600 <$> nowTimestamp
+      (height, size) <- writeBulkChain net file end full (kb * 1000)
+      report impl $
+        unwords ["chain of", show height, "blocks,", show size, "bytes,", show (most :: Int), "peers at most"]
+      withBulkNodes impl file height most $ \addrs ->
+        forM_ [1 .. most] $ \k -> do
+          mem <- newMemory net
+          withDownloadNode net (take k addrs) (memoryApplication mem) (\_ _ -> return ()) (params net) Bulk $
+            \t dl -> do
+              -- the headers first, so that the time is that of the blocks
+              _ <- waitForBest 300 t ((>= fromIntegral height) . (.height))
+              start <- getCurrentTime
+              cpu0 <- getCPUTime
+              waitUntil 1800 "every block" ((>= height) . (.handed) <$> downloadStats dl)
+              end' <- getCurrentTime
+              cpu1 <- getCPUTime
+              st <- downloadStats dl
+              let secs = realToFrac (diffUTCTime end' start) :: Double
+                  cpu = fromIntegral (cpu1 - cpu0) / 1e12 :: Double
+              report impl $
+                unwords
+                  [ show k,
+                    "peer(s):",
+                    show (round (fromIntegral st.handed / secs) :: Int),
+                    "blocks/s,",
+                    showFFloat (Just 1) (fromIntegral st.bytes / secs / 1e6) "",
+                    "MB/s,",
+                    show (round (cpu * 1e6 / fromIntegral st.handed) :: Int),
+                    "us CPU/block,",
+                    show st.bytes,
+                    "bytes in",
+                    show secs,
+                    "s"
+                  ]
+
+-- | Nodes that have imported a chain from a file, as many as asked, three
+-- to a container; their addresses for the node under test.
+withBulkNodes :: Impl -> FilePath -> Int -> Int -> ([String] -> IO a) -> IO a
+withBulkNodes impl file height = go []
+  where
+    go acc n f
+      | n <= 0 = f acc
+      | otherwise = withContainer impl $ \c -> do
+          let here = [0 .. min 3 n - 1]
+              args = ["-loadblock=/data/chain.dat", "-dbcache=32", "-par=1", "-debug=0"]
+          void (shell c "mkdir -p /data")
+          copyInto c file "/data/chain.dat"
+          forM_ here $ \i -> startNode c i args
+          forM_ here $ \i ->
+            waitUntil 900 ("node " <> show i <> " to import the chain") $
+              (>= height) . fromMaybe 0 . readMaybe . trim <$> cli c i ["getblockcount"]
+          addrs <- mapM (hostAddress c) here
+          go (acc <> addrs) (n - length here) f
+
 -- | Print a line of measurement.
 report :: Impl -> String -> IO ()
 report impl s = putStrLn ("      [" <> implName impl <> "] " <> s) >> hFlush stdout
@@ -329,14 +384,14 @@ withDownloadNode ::
   (TestNode -> Downloader -> IO a) ->
   IO a
 withDownloadNode net addrs app keep prm mode f =
+  -- No subscription of the test to the events of the node: one that is not
+  -- read holds every block that the node publishes.
   withPublisher $ \pub ->
-    withSubscription pub $ \sub ->
-      withTestNode net addrs withConnection (\cfg -> (setTimeout 600 cfg) {NC.pub = pub, NC.application = app}) $
-        \t0 -> do
-        let t = TestNode {node = t0.node, events = sub, net = net}
-            cfg =
+    withTestNode net addrs withConnection (\cfg -> (setTimeout 600 cfg) {NC.pub = pub, NC.application = app}) $
+      \t -> do
+        let cfg =
               DownloadConfig
-                { node = t0.node,
+                { node = t.node,
                   events = pub,
                   net = net,
                   application = app,

@@ -131,6 +131,7 @@ test-suite spec
       Haskoin.Node.RouterSpec
       Haskoin.NodeSpec
       Haskoin.Node.Test
+      Regtest.Bulk
       Regtest.Podman
       Paths_haskoin_node
   hs-source-dirs:

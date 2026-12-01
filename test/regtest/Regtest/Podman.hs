@@ -26,6 +26,7 @@ module Regtest.Podman
     thawNode,
     cli,
     shell,
+    copyInto,
     cliCommand,
     misbehaviourLogged,
     logged,
@@ -278,6 +279,13 @@ cliCommand i = unwords ["bitcoin-cli", "-regtest", "-datadir=" <> dataDir i, "-r
 shell :: Container -> String -> IO String
 shell c script =
   execWithin 600 c.pod regtest ["sh", "-c", "PATH=" <> implDir c.impl <> ":$PATH; " <> script]
+
+-- | Copy a file of the machine into the container, for its nodes to read,
+-- such as a chain for @-loadblock@ ("Regtest.Bulk").
+copyInto :: Container -> FilePath -> FilePath -> IO ()
+copyInto c from to = do
+  (code, _, err) <- podmanStatus 600 ["cp", from, containerName c.pod regtest <> ":" <> to]
+  unless (code == ExitSuccess) $ fail ("podman cp " <> from <> ": " <> err)
 
 -- | Whether node number @i@ wrote in its log that a peer misbehaved. Both
 -- nodes log the word when they punish a peer, with the category @net@ or
