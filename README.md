@@ -829,7 +829,8 @@ Every module is exposed and can be imported on its own:
 | `Haskoin.Node.PeerMgr`           | Finds, connects, ranks and drops peers                      |
 | `Haskoin.Node.PeerMgr.Lifecycle` | State machine for the life of a connection                  |
 | `Haskoin.Node.PeerMgr.Handshake` | State machine for the version handshake                     |
-| `Haskoin.Node.PeerMgr.Addresses` | State machine for the address book                          |
+| `Haskoin.Node.PeerMgr.Addresses` | State machine for the book of the configured peers          |
+| `Haskoin.Node.PeerMgr.AddrMan`   | The address manager of the reference nodes in the peer manager, and its outbound choices |
 | `Haskoin.Node.Chain`             | Keeps the header chain in sync                              |
 | `Haskoin.Node.Chain.Sync`        | State machine that decides which peer to ask for headers, and when the chain is synced |
 | `Haskoin.Node.Chain.Database`    | Storage of headers in RocksDB, with the marks and the tips  |

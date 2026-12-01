@@ -121,12 +121,14 @@ memory behind it:
   taken by the protocol machine of its connection. The downloader is
   started by the program (`withDownloader`), not by `withNode`; without it
   the machines take the blocks as before.
-- **The address book is not the address manager of the reference nodes.**
-  A `getaddr` is answered and addresses are passed on, but from a book that
-  keeps neither the services nor the age of an address, and the two peers
-  that an address is passed on to are drawn at random. The book is used
-  through two calls (`AddressManager`), which a port of the address manager
-  answers the same way.
+- **The address manager has only IPv4 and IPv6.** The addresses that the
+  node finds are kept by the address manager of the reference node
+  (`Haskoin.Network.AddrMan`, kept as `peers.dat` in the database), which
+  chooses each outbound connection as that node does: full relay,
+  block-relay-only on Bitcoin, feelers, anchors. The node reaches no Tor,
+  I2P or CJDNS peer, resolves the DNS seeds itself on each reload, and has
+  no fixed seeds. The two peers that an address is passed on to are drawn
+  at random, where the nodes choose them by a hash that changes daily.
 - **Five announced blocks at a time.** The machine of Bitcoin Core in
   haskoin-core fetches at most five blocks that a peer announces at once;
   the machine of Bitcoin Cash Node leaves the choice of the peer to the block

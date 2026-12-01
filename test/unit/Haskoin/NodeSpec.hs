@@ -297,7 +297,9 @@ spec = do
             _ -> Nothing
           eventually 30 "the header of the block" $ isJust <$> chainGetBlock testChain (headerHash b1.header)
           getBlocks net 5 p [headerHash b1.header] `shouldReturn` Nothing
-          receiveWithin 30 "disconnection" nodeEvents (\case PeerEvent (PeerDisconnected q) | q == p -> Just (); _ -> Nothing)
+          receiveWithin 30 "disconnection" nodeEvents $ \case
+            PeerEvent (PeerDisconnected q) | q == p -> Just ()
+            _ -> Nothing
           chainIsInvalid testChain (headerHash b1.header) `shouldReturn` False
           isJust <$> chainGetBlock testChain (headerHash b1.header) `shouldReturn` True
 
@@ -310,8 +312,9 @@ spec = do
             _ -> Nothing
           late `shouldBe` Just "late"
     it "does not connect to a private address that an online peer relays" $ do
-      let private = v4At (10, 1, 2, 3) 8333
-          public = v4At (8, 8, 4, 4) 8333
+      let port = fromIntegral net.defaultPort
+          private = v4At (10, 1, 2, 3) port
+          public = v4At (8, 8, 4, 4) port
           relay = MAddr (Addr [relayed private, relayed public])
       withTestNodeOpts
         (defOpts allBlocks) {react = reactWhenOnline [Right relay], discover = True}
@@ -320,12 +323,15 @@ spec = do
         $ \TestNode {..} -> do
           -- the public address shows that the relayed addresses were learned
           eventually 30 "public address tried" $ elem public <$> readTVarIO attempts
-          -- the node tries a new address every 0.1 to 5 seconds
-          threadDelay (6 * 1000 * 1000)
+          -- the node tries a new address every 0.1 to 0.5 seconds
+          threadDelay (3 * 1000 * 1000)
           readTVarIO attempts >>= (`shouldNotContain` [private])
     it "connects to at most one relayed address of each network group" $ do
-      let sameGroup = [v4At (45, 1, 2, 3) p | p <- [1000 .. 1015]]
-          others = [v4At (46, 1, 0, 1) 8333, v4At (47, 2, 0, 1) 8333]
+      -- Bitcoin Cash Node keeps one entry for each host, whatever the port:
+      -- the addresses of one group are of sixteen hosts
+      let port = fromIntegral net.defaultPort
+          sameGroup = [v4At (45, 1, 2, i) port | i <- [1 .. 16]]
+          others = [v4At (46, 1, 0, 1) port, v4At (47, 2, 0, 1) port]
           relay = MAddr (Addr (map relayed (sameGroup <> others)))
       withTestNodeOpts
         (defOpts allBlocks) {react = reactWhenOnline [Right relay], discover = True}
@@ -386,9 +392,11 @@ spec = do
 v4At :: (Word8, Word8, Word8, Word8) -> PortNumber -> SockAddr
 v4At a p = SockAddrInet p (tupleToHostAddress a)
 
--- | An address as a peer relays it in an addr message.
+-- | An address as a peer relays it in an addr message: a full node of
+-- Bitcoin Cash (@NODE_NETWORK@ and @NODE_BITCOIN_CASH@, which the address
+-- manager of Bitcoin Cash Node requires of an outbound peer).
 relayed :: SockAddr -> (Word32, NetworkAddress)
-relayed sa = (0, NetworkAddress nodeNetwork (fromMaybe (error "Not an IP address") (sockToHostAddress sa)))
+relayed sa = (0, NetworkAddress (nodeNetwork + 32) (fromMaybe (error "Not an IP address") (sockToHostAddress sa)))
 
 -- | Wait for the node to disconnect from this peer, failing after a while.
 waitForDisconnect :: Inbox NodeEvent -> Peer -> IO ()

@@ -125,6 +125,8 @@ module Haskoin.Node.PeerMgr
     peerMgrBan,
     BanStore (..),
     noBanStore,
+    AddrStore (..),
+    noAddrStore,
     HostKey,
     getPeers,
     getOnlinePeer,
@@ -141,15 +143,17 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (Async, ExceptionInLinkedThread (..), cancel, link, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, fromException)
+import Control.Exception (SomeException, finally, fromException)
 import Control.Monad (forM_, unless, void, when, (<=<))
 import Data.Bits (shiftL, (.&.), (.|.))
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Function (on)
 import Data.List (find, sort, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Int (Int64)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Serialize (encode)
@@ -171,11 +175,14 @@ import Haskoin.Node.Address
   )
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Eviction
+import Haskoin.Network.AddrMan.Address qualified as AA
+import Haskoin.Network.AddrMan.Outbound qualified as AO
 import Haskoin.Node.Driver (setFetching)
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer
 import Haskoin.Node.Peer.Remote (Grants, newRemoteOf)
+import Haskoin.Node.PeerMgr.AddrMan
 import Haskoin.Node.PeerMgr.Addresses
 import Haskoin.Node.PeerMgr.Handshake
 import Haskoin.Node.PeerMgr.Lifecycle
@@ -238,7 +245,9 @@ data PeerMgrConfig = PeerMgrConfig
     -- peer that connects gets the handshake and the pings only.
     backend :: !(Maybe Backend),
     -- | where the list of banned hosts is kept between runs
-    bans :: !BanStore
+    bans :: !BanStore,
+    -- | where the address manager is kept between runs
+    addrStore :: !AddrStore
   }
 
 -- | The store of the banned hosts: each with the time in seconds when its
@@ -247,6 +256,26 @@ data BanStore = BanStore
   { load :: IO [(HostKey, Word64)],
     save :: [(HostKey, Word64)] -> IO ()
   }
+
+-- | The store of the address manager ("Haskoin.Node.PeerMgr.AddrMan"):
+-- the bytes of @peers.dat@ and of @anchors.dat@ of the reference nodes.
+-- "Haskoin.Node" keeps them in the database of the headers.
+data AddrStore = AddrStore
+  { loadPeers :: IO (Maybe ByteString),
+    savePeers :: ByteString -> IO (),
+    loadAnchors :: IO (Maybe ByteString),
+    saveAnchors :: ByteString -> IO ()
+  }
+
+-- | A store of the address manager that keeps nothing.
+noAddrStore :: AddrStore
+noAddrStore =
+  AddrStore
+    { loadPeers = return Nothing,
+      savePeers = const (return ()),
+      loadAnchors = return Nothing,
+      saveAnchors = const (return ())
+    }
 
 -- | A store that keeps nothing.
 noBanStore :: BanStore
@@ -263,8 +292,11 @@ data PeerMgr = PeerMgr
     mailbox :: !(Mailbox PeerMgrMessage),
     -- | height of the best block, sent to peers in version messages
     best :: !(TVar BlockHeight),
-    -- | addresses to connect to
+    -- | the configured addresses to connect to
     addresses :: !(TVar (AddressBook SockAddr)),
+    -- | the address manager of the reference node of the network, for the
+    -- addresses that the node finds and chooses by itself
+    book :: !AddrBook,
     -- | open connections, fastest peers first
     peers :: !(TVar [OnlinePeer]),
     -- | the addresses of each configured peer, as its name last resolved
@@ -302,8 +334,10 @@ data Connected = NoPeers | SomePeers | AllPeers
 
 -- | Messages handled by the peer manager process.
 data PeerMgrMessage
-  = -- | connect to a peer address
-    Connect !SockAddr
+  = -- | connect to a peer address: a configured one, or one that the
+    -- address manager chose, for this kind of connection, and whether a
+    -- failure counts against the address
+    Connect !SockAddr !(Maybe (AO.ConnectionType, Bool))
   | -- | a peer connected to a listener, from this address
     Accepted !SockAddr !WithConnection
   | -- | the protocol machine of a connection reports
@@ -359,6 +393,12 @@ data OnlinePeer = OnlinePeer
     -- | whether the peer opened the connection. Such a peer may serve
     -- nothing: its version says what it offers.
     inbound :: !Bool,
+    -- | why the node chose the peer by itself, from its address manager:
+    -- full relay, blocks only, or a feeler; 'Nothing' for a configured or
+    -- an inbound peer
+    chosen :: !(Maybe AO.ConnectionType),
+    -- | the services that the version of the peer announced
+    announcedServices :: !Word64,
     -- | when the peer last sent a block that the application took as new,
     -- and a transaction that its mempool took; known only of the
     -- connections that a protocol machine runs
@@ -425,6 +465,10 @@ withPeerMgr cfg action = do
     discouraged <- newTVarIO Set.empty
     kept <- cfg.bans.load
     banned <- newTVarIO (Map.fromList [(h, posixSecondsToUTCTime (fromIntegral t)) | (h, t) <- kept])
+    savedPeers <- cfg.addrStore.loadPeers
+    savedAnchors <- cfg.addrStore.loadAnchors
+    started <- nowMicros
+    book <- newAddrBook cfg.net started savedPeers savedAnchors
     let mgr =
           PeerMgr
             { config = cfg,
@@ -432,6 +476,7 @@ withPeerMgr cfg action = do
               mailbox = inboxToMailbox inbox,
               best = best,
               addresses = addresses,
+              book = book,
               peers = peers,
               configured = configured,
               told = told,
@@ -441,7 +486,7 @@ withPeerMgr cfg action = do
               banned = banned
             }
     withAsync (peerManager mgr inbox) $ \a ->
-      withConnectLoop mgr (withListeners mgr (link a >> action mgr))
+      withConnectLoop mgr (withListeners mgr (link a >> action mgr)) `finally` saveBook mgr
 
 -- | Run the listeners of the configuration in the background. Each hands
 -- the connections it accepts to the peer manager, which decides on them in
@@ -510,7 +555,7 @@ dispatch mgr = \case
   PeerPing p n -> MPong (Pong n) `sendMessage` p
   PeerAddrs p nas -> relayedAddresses mgr p nas
   ManagerBest h -> atomically $ writeTVar mgr.best h
-  Connect sa -> connectPeer mgr sa
+  Connect sa kind -> connectPeer mgr sa kind
   Accepted sa conn -> acceptPeer mgr sa conn
   PeerReport p r -> peerReport mgr p r
   Broadcast n -> do
@@ -545,6 +590,12 @@ peerInput mgr p input = do
         MVerAck `sendMessage` p
       Announce -> do
         unless o.inbound . atomically $ modifyTVar' mgr.addresses (markConnected o.address)
+        -- the address manager hears of a handshake with an address it chose
+        when (isJust o.chosen) $ do
+          t <- nowMicros
+          forM_ (toService o.address) $ \s -> do
+            succeeded mgr.book (t `div` 1000000) s
+            servicesOf mgr.book s o.announcedServices
         logDebug mgr.config.logger ("Connected to peer " <> p.label)
         publish (PeerConnected p) mgr.config.pub
         logConnectedPeers mgr
@@ -587,8 +638,10 @@ relayedAddresses mgr p nas
                 <> cs (show (length sas))
                 <> " routable"
             )
-          atomically . modifyTVar' mgr.addresses $ \book ->
-            foldr (addAddress Discovered) book sas
+          t <- nowMicros
+          let secs = t `div` 1000000
+          (bookManager mgr).learn o.address [toNetworkAddressV2 (fromIntegral secs, na) | na <- nas]
+          return (length sas `seq` ())
         _ ->
           logDebug
             mgr.config.logger
@@ -610,8 +663,14 @@ peerDied mgr a e = do
         writeTVar mgr.peers (filter (/= o) ops)
         -- The address of a peer that connected to this node is not one to
         -- connect to: the book hears nothing of it.
-        unless o.inbound $ modifyTVar' mgr.addresses (finishAddress now outcome o.address)
+        when o.configured $ modifyTVar' mgr.addresses (finishAddress now outcome o.address)
         return (Just (o, outcome))
+  -- The address manager hears when a connection that it chose ends, but for
+  -- one that relays blocks only (@AddrMan::Connected@ in @FinalizeNode@).
+  forM_ gone $ \(o, _) ->
+    when (o.state.announced && isJust o.chosen && o.chosen /= Just AO.BlockRelay) $ do
+      t <- nowMicros
+      forM_ (toService o.address) $ \s -> finished mgr.book (t `div` 1000000) s
   case gone of
     Nothing -> logError mgr.config.logger "Unknown peer process stopped"
     Just (o, outcome) -> do
@@ -674,24 +733,87 @@ logConnectedPeers mgr = do
 -- the seeds are loaded when there is nothing to try and they were not loaded
 -- recently.
 --
--- Configured peers come first. Otherwise an address is picked at random among
--- those in a network group that the node is not connected to yet, as Bitcoin
--- Core requires of its automatic outbound connections (see 'netGroup'), and
--- only while a slot is free that no configured peer is waiting for
--- ('othersFit').
-getNewPeer :: PeerMgr -> IO (Maybe SockAddr)
+-- Configured peers come first, from the book of the configuration. Then, if
+-- discovery is on and a slot is free that no configured peer is waiting for
+-- ('othersFit'), the address manager decides, as the loop of the reference
+-- node does ('AO.nextConnection'): a full-relay or block-relay-only peer, a
+-- feeler, an anchor, at most one of each group.
+getNewPeer :: PeerMgr -> IO (Maybe (SockAddr, Maybe (AO.ConnectionType, Bool)))
 getNewPeer mgr = do
   now <- getCurrentTime
   reload <- needsReload now <$> readTVarIO mgr.addresses
   when reload $ loadPeers mgr now
   r <- randomIO
-  atomically $ do
-    used <- usedGroups . outbound <$> readTVar mgr.peers
-    room <- othersFit mgr
-    stateTVar mgr.addresses $ \book ->
-      case takeAddress now r (\sa -> room && netGroup sa `notElem` used) book of
-        Just (sa, book') -> (Just sa, book')
-        Nothing -> (Nothing, book)
+  configured <- atomically . stateTVar mgr.addresses $ \book ->
+    case takeAddress now r (const True) book of
+      Just (sa, book') -> (Just sa, book')
+      Nothing -> (Nothing, book)
+  room <- atomically (othersFit mgr)
+  case configured of
+    Just sa -> return (Just (sa, Nothing))
+    Nothing
+      | mgr.config.discover && room -> automatic
+      | otherwise -> return Nothing
+  where
+    automatic = do
+      t <- nowMicros
+      ops <- outbound <$> readTVarIO mgr.peers
+      let peers =
+            [ AO.Peer
+                { address = s,
+                  connectionType = maybe AO.Manual id o.chosen,
+                  successfullyConnected = isOnline o.state,
+                  disconnecting = False
+                }
+            | o <- ops,
+              Just s <- [toService o.address]
+            ]
+      nextOutbound mgr.book (outboundConfig mgr) t peers >>= \case
+        AO.Wait -> return Nothing
+        d -> case fromService d.address.service of
+          Nothing -> return Nothing
+          Just sa -> do
+            -- a feeler waits up to a second, so that nodes do not act in step
+            when (d.delay > 0) $ threadDelay (fromIntegral (min 1000000 d.delay))
+            return (Just (sa, Just (d.connectionType, d.countFailure)))
+
+-- | What the loop of outbound connections of the reference node is told of
+-- this node: its slots, the networks it reaches (IPv4 and IPv6), no DNS or
+-- fixed seeds of its own (the node resolves the seeds of the network
+-- itself, 'loadPeers').
+outboundConfig :: PeerMgr -> AO.OutboundConfig
+outboundConfig mgr =
+  let fam = mgr.config.net.chain
+      base = AO.defaultOutboundConfig fam (fromIntegral mgr.config.net.defaultPort)
+      full = min AO.maxOutboundFullRelayConnections mgr.config.maxPeers
+      blocks = min (AO.maxBlockRelayOnlyConnections fam) (max 0 (mgr.config.maxPeers - full))
+   in base
+        { AO.maxOutboundFullRelay = full,
+          AO.maxOutboundBlockRelay = blocks,
+          AO.reachable = Set.fromList [AA.NetIPv4, AA.NetIPv6],
+          AO.dnsSeed = False,
+          AO.fixedSeeds = False
+        }
+
+-- | The time in microseconds since 1970, as the address manager takes it.
+nowMicros :: IO Int64
+nowMicros = floor . (* 1000000) . utcTimeToPOSIXSeconds <$> getCurrentTime
+
+-- | Keep the address manager, and the addresses of the block-relay-only
+-- peers as anchors, for the next run.
+saveBook :: PeerMgr -> IO ()
+saveBook mgr = do
+  bytes <- peersDat mgr.book
+  mgr.config.addrStore.savePeers bytes
+  ops <- getPeers mgr
+  now <- (`div` 1000000) <$> nowMicros
+  let anchors =
+        [ (s, o.announcedServices)
+        | o <- ops,
+          o.chosen == Just AO.BlockRelay,
+          Just s <- [toService o.address]
+        ]
+  mgr.config.addrStore.saveAnchors (anchorsDat mgr.book now anchors)
 
 -- | Whether a seed or gossiped address may be connected to now: a slot is
 -- free, and no configured peer that has no connection is waiting for it
@@ -706,10 +828,6 @@ othersFit mgr = do
 outbound :: [OnlinePeer] -> [OnlinePeer]
 outbound = filter (not . (.inbound))
 
--- | Network groups of the open connections.
-usedGroups :: [OnlinePeer] -> [NetGroup]
-usedGroups = map (netGroup . (.address))
-
 -- | Resolve the configured peers and, if discovery is on, the seeds of the
 -- network, and add them to the address book. Seed results must be routable,
 -- like relayed addresses: whoever answers the DNS query could otherwise point
@@ -723,34 +841,37 @@ loadPeers mgr now = do
   -- one list for each name: a name is one peer, whatever it resolves to
   names <- mapM (toSockAddr net) mgr.config.peers
   let configured = concat names
-  seeds <- if mgr.config.discover then filter isRoutable <$> resolve net.seeds else return []
+      secs = floor (utcTimeToPOSIXSeconds now)
+  when mgr.config.discover $
+    forM_ net.seeds $ \seed -> do
+      sas <- filter isRoutable <$> resolve [seed]
+      addSeeds mgr.book secs seed sas
   atomically $ do
     writeTVar mgr.configured names
     modifyTVar' mgr.addresses $ \book ->
-      markLoaded now $
-        foldr (addAddress Seeded) (foldr (addAddress Configured) book configured) seeds
+      markLoaded now (foldr (addAddress Configured) book configured)
 
--- | Start a peer process for an address taken from the address book and send
--- it our version, unless there are no free slots, the address is connected
--- already, or it is a seed or gossiped address in a network group that the
--- node is connected to already, or one that would take the slot kept for a
--- configured peer that has no connection. Then the address is given back.
-connectPeer :: PeerMgr -> SockAddr -> IO ()
-connectPeer mgr sa = do
+-- | Start a peer process for an address and send it our version, unless
+-- there are no free slots or the address is connected already. A configured
+-- address that is not connected to is given back to the book. An address of
+-- the address manager is marked as tried there (@AddrMan::Attempt@), as the
+-- reference node marks it before it connects; the address manager chose it
+-- by the rules of slots and groups of that node.
+connectPeer :: PeerMgr -> SockAddr -> Maybe (AO.ConnectionType, Bool) -> IO ()
+connectPeer mgr sa kind = do
   ops <- outbound <$> readTVarIO mgr.peers
-  source <- addressSource sa <$> readTVarIO mgr.addresses
-  room <- atomically (othersFit mgr)
+  let configured = isNothing kind
   if
     | length ops >= mgr.config.maxPeers -> giveBack "no free slots"
     | any ((== sa) . (.address)) ops -> giveBack "already connected"
-    | source /= Just Configured && not room -> giveBack "the free slots are kept for configured peers"
-    | source /= Just Configured && netGroup sa `elem` usedGroups ops ->
-        giveBack "network group in use"
     | otherwise -> do
-        logDebug mgr.config.logger ("Connecting to peer " <> cs (show sa))
-        let configured = source == Just Configured
-            granted = if configured then mgr.config.permissions else mempty
-        (p, nonce) <- launchPeer mgr sa False configured granted (mgr.config.connect sa)
+        let as = maybe "" ((" as " <>) . cs . show . fst) kind
+        logDebug mgr.config.logger ("Connecting to peer " <> cs (show sa) <> as)
+        t <- nowMicros
+        forM_ kind $ \(_, countFailure) ->
+          forM_ (toService sa) $ \s -> attempted mgr.book (t `div` 1000000) s countFailure
+        let granted = if configured then mgr.config.permissions else mempty
+        (p, nonce) <- launchPeer mgr sa False configured (fst <$> kind) granted (mgr.config.connect sa)
         -- a protocol machine sends its version by itself
         unless p.driven $ do
           ver <- ourVersion mgr sa nonce
@@ -760,7 +881,7 @@ connectPeer mgr sa = do
       logDebug
         mgr.config.logger
         ("Not connecting to peer " <> cs (show sa) <> ": " <> why)
-      atomically $ modifyTVar' mgr.addresses (returnAddress sa)
+      when (isNothing kind) . atomically $ modifyTVar' mgr.addresses (returnAddress sa)
 
 -- | Our version message for the peer at an address, with a nonce.
 ourVersion :: PeerMgr -> SockAddr -> Word64 -> IO Version
@@ -776,8 +897,9 @@ ourVersion mgr sa nonce = do
 -- | Start the process of a peer and list it among the connections: for an
 -- address that this node connects to, or for a connection that it accepted.
 -- Gives the handle of the peer and the nonce of the version for it.
-launchPeer :: PeerMgr -> SockAddr -> Bool -> Bool -> Grants -> WithConnection -> IO (Peer, Word64)
-launchPeer mgr sa inbound configured granted conn = do
+launchPeer ::
+  PeerMgr -> SockAddr -> Bool -> Bool -> Maybe AO.ConnectionType -> Grants -> WithConnection -> IO (Peer, Word64)
+launchPeer mgr sa inbound configured kind granted conn = do
   nonce <- randomIO
   seed <- randomIO
   now <- getCurrentTime
@@ -804,7 +926,7 @@ launchPeer mgr sa inbound configured granted conn = do
         Drive
           { backend = b {ownNonce = isOwnNonce mgr, addresses = addressesToGive mgr},
             key = key,
-            role = if inbound then RoleInbound else if configured then RoleManual else RoleOutbound,
+            role = roleOf inbound configured kind,
             peerNetwork = addrNet,
             peerIsLocal = local,
             report = \q r -> PeerReport q r `send` mgr.mailbox
@@ -823,11 +945,23 @@ launchPeer mgr sa inbound configured granted conn = do
           nonce = nonce,
           configured = configured,
           inbound = inbound,
+          chosen = kind,
+          announcedServices = 0,
           lastBlock = Nothing,
           lastTx = Nothing
         }
         : x
   return (p, nonce)
+
+-- | The role of a connection, as its machine is told.
+roleOf :: Bool -> Bool -> Maybe AO.ConnectionType -> Role
+roleOf inbound configured kind
+  | inbound = RoleInbound
+  | configured = RoleManual
+  | otherwise = case kind of
+      Just AO.BlockRelay -> RoleBlockRelay
+      Just AO.Feeler -> RoleFeeler
+      _ -> RoleOutbound
 
 -- | Whether a nonce is that of the version of a connection that this node
 -- opened and whose handshake is not complete: a version that carries it
@@ -858,39 +992,20 @@ maxAddrToSend, maxPctAddrToSend :: Int
 maxAddrToSend = 1000
 maxPctAddrToSend = 23
 
--- | The address book as an address manager. It learns the routable IPv4
--- and IPv6 addresses, when discovery is on. It gives a random choice of the
--- addresses that it was told of or connected to, never the configured ones,
--- which are the operator's. The book keeps neither the services nor the
--- time that an address was last seen: those it gives are stamped now, with
--- the services of a full node, which is what the node asks of the peers it
--- connects to.
+-- | The address manager of the reference node as the protocol sees it
+-- ("Haskoin.Node.PeerMgr.AddrMan"). It learns the addresses of peers when
+-- discovery is on, with the peer as their source, and gives the answer to
+-- a @getaddr@ that the reference node gives: at most 1000 addresses and 23
+-- percent of those known, the same for about a day.
 bookManager :: PeerMgr -> AddressManager
 bookManager mgr =
   AddressManager
-    { learn = \_ as ->
+    { learn = \from as ->
         when mgr.config.discover $ do
-          let sas = filter isRoutable (mapMaybe toSock as)
-          atomically . modifyTVar' mgr.addresses $ \book -> foldr (addAddress Discovered) book sas,
-      give = \most pct -> do
-        book <- readTVarIO mgr.addresses
-        now <- getCurrentTime
-        let net = mgr.config.net
-            services = if net.segWit then nodeNetwork .|. nodeWitness else nodeNetwork
-            stamp = floor (utcTimeToPOSIXSeconds now) :: Word32
-            known =
-              [ toNetworkAddressV2 (stamp, NetworkAddress services h)
-              | sa <- knownAddresses book,
-                addressSource sa book /= Just Configured,
-                isRoutable sa,
-                Just h <- [sockToHostAddress sa]
-              ]
-            count = min most (pct * length known `div` 100)
-        keys <- mapM (const (randomIO :: IO Word64)) known
-        return (take count (map snd (sortOn fst (zip keys known))))
+          t <- nowMicros
+          learnAddresses mgr.book (t `div` 1000000) from as,
+      give = \_ _ -> nowMicros >>= giveAddresses mgr.book
     }
-  where
-    toSock a = hostToSockAddr . (.address) . snd <$> fromNetworkAddressV2 a
 
 -- | The addresses to give a peer that asks for some.
 addressesToGive :: PeerMgr -> IO [NetworkAddressV2]
@@ -916,6 +1031,7 @@ peerReport mgr p r = do
     SawVersion v
       -- of a peer that this node chose, the services that it always asked
       | p.chained -> do
+          touch (\o -> o {announcedServices = v.services})
           nonces <- map (.nonce) <$> readTVarIO mgr.peers
           peerInput mgr p $
             either (Refused now) (GotHandshake now . GotVersion) (checkVersion mgr.config.net nonces v)
@@ -955,6 +1071,8 @@ peerReport mgr p r = do
           nonce = n,
           configured = o.configured,
           inbound = o.inbound,
+          chosen = o.chosen,
+          announcedServices = o.announcedServices,
           lastBlock = o.lastBlock,
           lastTx = o.lastTx
         }
@@ -991,7 +1109,7 @@ acceptPeer mgr sa conn = do
   where
     keep = do
       logDebug mgr.config.logger ("Connection from " <> cs (show sa) <> " accepted")
-      void (launchPeer mgr sa True False mempty conn)
+      void (launchPeer mgr sa True False Nothing mempty conn)
 
 -- | Whether a connection was told to close.
 isLeaving :: PeerState -> Bool
@@ -1058,11 +1176,18 @@ withConnectLoop :: PeerMgr -> IO a -> IO a
 withConnectLoop mgr act =
   withAsync go $ \a -> link a >> act
   where
-    go = loopForever $ do
-      n <- length . outbound <$> readTVarIO mgr.peers
-      when (n < mgr.config.maxPeers) $
-        getNewPeer mgr >>= mapM_ (\sa -> Connect sa `send` mgr.mailbox)
-      threadDelay =<< randomRIO (100000 :: Int, 5000000)
+    go = do
+      saved <- nowMicros >>= newTVarIO
+      loopForever $ do
+        n <- length . outbound <$> readTVarIO mgr.peers
+        when (n < mgr.config.maxPeers) $
+          getNewPeer mgr >>= mapM_ (\(sa, kind) -> Connect sa kind `send` mgr.mailbox)
+        -- the address manager is kept every 15 minutes
+        -- (@DUMP_PEERS_INTERVAL@ of both nodes)
+        t <- nowMicros
+        due <- (\l -> t - l > 15 * 60 * 1000000) <$> readTVarIO saved
+        when due $ saveBook mgr >> atomically (writeTVar saved t)
+        threadDelay =<< randomRIO (100000 :: Int, 500000)
 
 -- | Peers that are online, sorted so that those with the lowest median ping
 -- come first. Peers in the handshake or being disconnected are left out.

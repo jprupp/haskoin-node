@@ -56,6 +56,9 @@ module Haskoin.Node.Chain.Database
     HeadersOutcome (..),
     loadBans,
     saveBans,
+    loadBlob,
+    saveBlob,
+    Blob (..),
     MissingBestBlock (..),
     getMarks,
     putMark,
@@ -66,6 +69,7 @@ where
 
 import Control.Exception (Exception, throwIO)
 import Control.Monad (guard, unless, when)
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -144,6 +148,34 @@ loadBans c = maybe [] id <$> retrieveCommon c.db c.cf BanListKey
 -- | Replace the list of banned hosts.
 saveBans :: ChainDB -> [(Either Word32 (Word32, Word32, Word32, Word32), Word64)] -> IO ()
 saveBans c = insertCommon c BanListKey
+
+-- | What else the node keeps next to the headers, as bytes: the address
+-- manager as @peers.dat@ (key @0x96@) and the anchors as @anchors.dat@
+-- (key @0x97@) of the reference nodes. Like the bans, they are outside
+-- the range that a change of data version purges.
+data Blob = PeersDat | AnchorsDat
+  deriving stock (Eq, Show)
+
+instance Serialize Blob where
+  get =
+    getWord8 >>= \case
+      0x96 -> return PeersDat
+      0x97 -> return AnchorsDat
+      _ -> fail "not a blob key"
+  put PeersDat = putWord8 0x96
+  put AnchorsDat = putWord8 0x97
+
+instance Key Blob
+
+instance KeyValue Blob ByteString
+
+-- | The bytes kept under a key, if any.
+loadBlob :: ChainDB -> Blob -> IO (Maybe ByteString)
+loadBlob c = retrieveCommon c.db c.cf
+
+-- | Keep bytes under a key.
+saveBlob :: ChainDB -> Blob -> ByteString -> IO ()
+saveBlob = insertCommon
 
 -- | Key of a block header.
 newtype BlockHeaderKey = BlockHeaderKey BlockHash

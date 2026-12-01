@@ -29,8 +29,8 @@ Time and randomness are inputs of the transitions, never read inside them.
 | Peer writer | `Haskoin.Node.Peer.peer`, one per connection | the socket's write side |
 | Peer reader | the same, in a linked thread | the socket's read side |
 | Housekeeping | `withHousekeeping`, one per connection | nothing: sends `CheckPeer` ticks |
-| Peer manager | `Haskoin.Node.PeerMgr.peerManager` | the list of connections and their `PeerState`, the address book |
-| Connect loop | `withConnectLoop` | nothing: sends `Connect` |
+| Peer manager | `Haskoin.Node.PeerMgr.peerManager` | the list of connections and their `PeerState`, the book of the configured peers |
+| Connect loop | `withConnectLoop` | the state of the loop of outbound connections of the address manager: sends `Connect`, keeps `peers.dat` every 15 minutes |
 | Listeners | `withListeners`, one per `Listener` of the configuration | the listening socket: sends `Accepted` |
 | Driven peer | `Haskoin.Node.Peer.drivenSession`, in place of the peer writer on a connection that a machine runs | the socket's write side and the state of the protocol machine of the connection |
 | Chain | `Haskoin.Node.Chain` | the header database, `ChainState` |
@@ -279,6 +279,16 @@ leave, withhold blocks and lie about their chains check that every block is
 handed over exactly once, that no peer passes its limit, that no block is
 asked of two peers, that the bytes waiting for the application stay within
 the budget, and that a stalled peer is dropped within its timeout.
+
+## The address manager
+
+The address manager of haskoin-core is a pure value; `Haskoin.Node.PeerMgr.AddrMan`
+holds it in a `TVar`, with the state of the loop of outbound connections
+and the cache of `getaddr` answers. Every operation reads and writes them
+in one transaction, so the peer manager (attempts, handshakes, ends,
+addresses learned and given) and the connect loop (the next connection,
+the seeds) never see half of an operation. The connect loop alone makes
+decisions; the peer manager only reports.
 
 ## Reservations
 

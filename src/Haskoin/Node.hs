@@ -179,7 +179,7 @@ import Haskoin.Node.Application
 import Haskoin.Node.Driver (newShared)
 import Haskoin.Node.Block
 import Haskoin.Node.Chain
-import Haskoin.Node.Chain.Database (ChainDB (..), loadBans, saveBans)
+import Haskoin.Node.Chain.Database (Blob (..), ChainDB (..), loadBans, loadBlob, saveBans, saveBlob)
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer
@@ -499,6 +499,14 @@ withNode cfg action =
           bans =
             let store = ChainDB {db = cfg.db, cf = cfg.cf}
              in BanStore {load = loadBans store, save = saveBans store},
+          addrStore =
+            let store = ChainDB {db = cfg.db, cf = cfg.cf}
+             in AddrStore
+                  { loadPeers = loadBlob store PeersDat,
+                    savePeers = saveBlob store PeersDat,
+                    loadAnchors = loadBlob store AnchorsDat,
+                    saveAnchors = saveBlob store AnchorsDat
+                  },
           backend =
             Just
               Backend

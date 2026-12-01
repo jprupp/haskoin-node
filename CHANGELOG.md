@@ -137,6 +137,15 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **The address manager of the reference nodes.** The addresses the node
+  finds are kept by `Haskoin.Network.AddrMan` of haskoin-core (one manager of
+  the family of the network, its generators and secret key from the entropy
+  of the system, kept in the database as `peers.dat` and `anchors.dat`), and
+  each outbound connection is chosen by `nextConnection`: full relay,
+  block-relay-only on Bitcoin, feelers, anchors (`Haskoin.Node.PeerMgr.AddrMan`).
+  The book of the node keeps only the configured peers. `OnlinePeer` has
+  `chosen` and `announcedServices`, `PeerMgrConfig` an `addrStore`, `Role`
+  `RoleBlockRelay` and `RoleFeeler`.
 - **The fixed protocol machines of haskoin-core.** The node takes the
   services and the name it gives from the options of the machines, which
   serve a `getdata` one block a pass themselves and learn the headers they

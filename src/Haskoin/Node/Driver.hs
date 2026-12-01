@@ -218,8 +218,12 @@ isFetching (Shared _ _ f) = readTVarIO f
 data Role
   = -- | the peer connected to this node
     RoleInbound
-  | -- | this node chose the peer by itself
+  | -- | this node chose the peer by itself, to relay everything
     RoleOutbound
+  | -- | this node chose the peer by itself, to relay blocks only (Bitcoin)
+    RoleBlockRelay
+  | -- | this node chose the peer by itself, to test its address and leave
+    RoleFeeler
   | -- | the peer is one of the configuration
     RoleManual
   deriving stock (Eq, Show)
@@ -340,6 +344,8 @@ openSession b role addrNet local opened seed = case P.machine b.net of
         { connectionType = case role of
             RoleInbound -> P.Inbound
             RoleOutbound -> P.OutboundFullRelay
+            RoleBlockRelay -> P.BlockRelayOnly
+            RoleFeeler -> P.Feeler
             RoleManual -> P.Manual,
           permissions = mempty,
           peerNetwork = addrNet,
