@@ -5,7 +5,7 @@
 -- @p2p_ibd_stalling.py@ is replayed step by step.
 module Haskoin.Node.Download.MachineSpec (spec) where
 
-import Data.ByteString qualified as B
+import Data.ByteString.Char8 qualified as C8
 import Data.Int (Int64)
 import Data.List (sort)
 import Data.Map.Strict (Map)
@@ -42,7 +42,7 @@ spec = describe "Haskoin.Node.Download.Machine" $ do
 -- * Helpers
 
 hashOf :: Int -> BlockHash
-hashOf i = BlockHash (sha256 (B.pack (map (fromIntegral . (`div` (256 :: Int))) [i, i `div` 256, i `div` 65536] <> [fromIntegral i])))
+hashOf i = BlockHash (sha256 (C8.pack (show i)))
 
 chainOf :: Int -> [BlockHash]
 chainOf n = map hashOf [1 .. n]
@@ -510,6 +510,10 @@ completes m sc =
    in counterexample (unlines (take 5 s.violations))
         . counterexample ("missing: " <> show (take 10 missing))
         . counterexample ("held by: " <> show [(ht, flightsOf (hashOf ht) s.machine) | ht <- take 3 missing])
+        . counterexample
+          ( "connections: "
+              <> show [(c, i, describePeer c s.machine) | (c, i) <- Map.toList s.conns]
+          )
         . counterexample ("drops: " <> show (take 10 s.drops))
         $ null s.violations && null missing
 
@@ -610,7 +614,7 @@ compactSpec = do
         (d4, o4) = deliver d3 (4, 14)
     [x | x@(HighBandwidth {}) <- o1] `shouldBe` [HighBandwidth 1 True]
     highBandwidthPeers d3 `shouldBe` [1, 2, 3]
-    [x | x@(HighBandwidth {}) <- o4] `shouldBe` [HighBandwidth 1 False, HighBandwidth 4 True]
+    [x | x@(HighBandwidth {}) <- o4] `shouldBe` [HighBandwidth 4 True, HighBandwidth 1 False]
     highBandwidthPeers d4 `shouldBe` [2, 3, 4]
   it "rebuilds a compact block, asks for the missing transactions, and takes the filled block" $ do
     let d = fst (step 0 (NewChain 10 [hashOf 11]) connected)
@@ -646,6 +650,20 @@ compactSpec = do
     [fs | Request 1 fs <- o2] `shouldBe` [[AsCompact (hashOf 15)]]
     o3 `shouldBe` [Rebuild p (hashOf 15) 15 | p <- [1 .. 4]]
     flightsOf (hashOf 15) d3 `shouldBe` [1, 2, 3]
+  it "keeps an outbound peer among the high-bandwidth peers when an inbound one comes" $ do
+    let inbound = hbPeer {outbound = False}
+        d0 = fst (feed 0 (concat [[Connected p inbound, Availability p (Avail 10 10 True)] | p <- [5, 6, 7]]) connected)
+        deliver d (p, ht) =
+          let e1 = fst (step 0 (NewChain (ht - 1) [hashOf ht]) d)
+              e2 = fst (step 0 (Received p (hashOf ht) (Just ht) 100 ht) e1)
+           in step 0 (Validated ht True) e2
+        (d1, _) = deliver d0 (1, 11)
+        (d2, _) = deliver d1 (5, 12)
+        (d3, _) = deliver d2 (6, 13)
+        (d4, o4) = deliver d3 (7, 14)
+    highBandwidthPeers d3 `shouldBe` [1, 5, 6]
+    [x | x@(HighBandwidth {}) <- o4] `shouldBe` [HighBandwidth 7 True, HighBandwidth 5 False]
+    highBandwidthPeers d4 `shouldBe` [1, 6, 7]
   it "ignores an unsolicited compact block from a peer that is not high-bandwidth" $ do
     let d = fst (step 0 (NewChain 10 [hashOf 11]) connected)
         (_, os) = step 0 (CompactArrived 2 (hashOf 11) 11) d

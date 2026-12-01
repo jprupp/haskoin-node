@@ -49,9 +49,11 @@
 -- those of the peer manager. A connection that a peer opened is run by the
 -- protocol machine of the reference node ("Haskoin.Node.Driver"), which
 -- validates the blocks it receives itself. Each peer is asked for its
--- headers once when it connects, starting from the parent of the best
--- header so that an answer always names a block (as Bitcoin Core asks), and
--- its announcements keep the machine up to date on how far its chain goes.
+-- headers when it connects and again when the headers are synced, starting
+-- from the parent of the best header so that an answer always names a block
+-- (as Bitcoin Core asks), and its announcements keep the machine up to date
+-- on how far its chain goes. While the headers sync, a peer is known as far
+-- as its answer went; the blocks above are fetched from the others.
 --
 -- = Threads
 --
@@ -76,6 +78,7 @@ module Haskoin.Node.Download
     Reason (..),
     params,
     defaultBulk,
+    Micros,
   )
 where
 
@@ -318,7 +321,12 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
       ib <- app.initialBlockDownload
       feed (SetTip ht ib) st0
     nodeEvent e st0 = case e of
-      ChainEvent (ChainBestBlock bn) -> newBest bn st0
+      ChainEvent (ChainBestBlock _) -> newBest st0
+      -- the headers are synced: every peer is asked where its chain is,
+      -- as Bitcoin Core asks every peer once its best header is recent;
+      -- until then a peer is known from its first answer and its
+      -- announcements
+      ChainEvent (ChainSynced _) -> mapM_ (askHeaders . fst) st0.peerIds >> return st0
       PeerEvent (PeerConnected p)
         | not p.driven -> connected p st0
       PeerEvent (PeerDisconnected p)
@@ -345,17 +353,23 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
             feed
               (Connected i inf)
               st0 {peerIds = (p, i) : st0.peerIds, nextId = i + 1, infos = Map.insert i inf st0.infos}
-          -- ask for headers from the parent of the best header, so
-          -- that the answer names a block of the peer's chain
-          bst <- chainGetBest cfg.node.chain
-          from <- fromMaybe bst <$> chainGetBlock cfg.node.chain bst.header.prev
-          loc <- chainLocator cfg.node.chain from
-          sendMessage (MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero}) p
+          askHeaders p
           return st1
+    -- ask for headers from the parent of the best header, so that the
+    -- answer names a block of the peer's chain, as Bitcoin Core asks
+    askHeaders p = do
+      bst <- chainGetBest cfg.node.chain
+      from <- fromMaybe bst <$> chainGetBlock cfg.node.chain bst.header.prev
+      loc <- chainLocator cfg.node.chain from
+      sendMessage (MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero}) p
     message i m st0 = case m of
       MBlock b -> do
         let h = headerHash b.header
-        ht <- heightOnChain h
+        -- the machine knows the height of a block it asked for
+        ht <-
+          if null (flightsOf h st0.machine)
+            then heightOnChain h
+            else return Nothing
         feed (Received i h ht (B.length (encode b)) b) st0
       MNotFound (H.NotFound ivs) ->
         feed (NotFound i [BlockHash v.invHash | v <- ivs, isBlockInv v.invType]) st0
@@ -387,7 +401,11 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
     infoOf i st0 = Map.lookup i st0.infos
     -- the peer showed a block: how far along the best chain its chain
     -- goes now (@UpdateBlockAvailability@ keeps the one with most work)
-    announced i h st0 =
+    announced i h st00 = do
+      -- the chain may have stored the header before its event reached
+      -- this thread: the machine learns of it first, as Bitcoin Core
+      -- accepts a header before it fetches the block directly
+      st0 <- newBest st00
       chainGetBlock cfg.node.chain h >>= \case
         Nothing -> return st0
         Just bn -> case Map.lookup i st0.peerBest of
@@ -407,7 +425,12 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
     appTipWork = do
       t <- app.tip
       maybe 0 (.work) <$> chainGetBlock cfg.node.chain t
-    newBest bn st0 = do
+    -- the best header as the chain has it now: the event may be older than
+    -- a header that a peer's message already showed
+    newBest st0 = do
+      bn <- chainGetBest cfg.node.chain
+      if bn == st0.bestSeen then return st0 else newChain bn st0
+    newChain bn st0 = do
       split <- fromMaybe st0.bestSeen <$> chainGetSplitBlock cfg.node.chain st0.bestSeen bn
       parents <- chainGetParents cfg.node.chain (split.height + 1) bn
       let hs = map (headerHash . (.header)) (parents <> [bn | bn.height > split.height])

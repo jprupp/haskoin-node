@@ -57,8 +57,9 @@
 -- = The best header chain
 --
 -- The chain is an abstract input: a sequence of block hashes and the height
--- of the first. A peer's chain is described relative to it ('Avail'): the
--- height up to which it has our chain, and the height of its best block.
+-- of the first. A peer's chain is described relative to it, by an
+-- t'Avail': the height up to which it has our chain, and the height of its
+-- best block.
 -- Where the reference nodes would download a block of a fork whose work is
 -- between that of the tip and that of the best header, this machine fetches
 -- only blocks of the best header chain; the fork is fetched once it is the
@@ -83,6 +84,7 @@ module Haskoin.Node.Download.Machine
     defaultBulk,
     params,
     witnessHeight,
+    Micros,
 
     -- * State
     Mode (..),
@@ -113,10 +115,11 @@ module Haskoin.Node.Download.Machine
     isConnected,
     committedBytes,
     duplicateFlights,
+    describePeer,
   )
 where
 
-import Data.Bits ((.&.))
+import Data.Bits (shiftL, shiftR, xor, (.&.))
 import Data.Foldable (toList)
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
@@ -350,7 +353,8 @@ data Input p b
   | -- | the application chose a mode
     SetMode !Mode
   | -- | a block arrived: its hash, its height on the best chain if it is
-    -- there, its size in bytes, and the block
+    -- there ('Nothing' will do for a block in flight, whose height the
+    -- machine knows), its size in bytes, and the block
     Received !p !BlockHash !(Maybe Int) !Int !b
   | -- | the peer does not have these blocks
     NotFound !p ![BlockHash]
@@ -461,8 +465,10 @@ data Download p b = Download
     -- | the high-bandwidth compact block peers, the oldest first
     -- (@lNodesAnnouncingHeaderAndIDs@)
     announcers :: ![p],
-    -- | to vary the order in which peers are served
-    turn :: !Int
+    -- | to vary the order in which peers are served, as the reference
+    -- nodes shuffle theirs: a generator of pseudo-random numbers, with a
+    -- fixed seed, so that a run can be replayed
+    turn :: !Word64
   }
 
 -- | A download with no chain but the genesis block, no peer, in bulk mode,
@@ -490,7 +496,7 @@ newDownload prm genesis =
       sizeAvg = 1000000,
       sizeMax = 0,
       announcers = [],
-      turn = 0
+      turn = 0x9E3779B97F4A7C15
     }
 
 -- | The mode.
@@ -806,13 +812,24 @@ removeAll h d = foldl' (\acc p -> removeRequest p h acc) d (flightsOf h d)
 
 -- * Choosing blocks
 
--- | Run the choice for every peer, in an order that turns.
+-- | Run the choice for every peer, starting from a peer drawn at random.
+-- A counter would do in a real network, but its period can fall in step
+-- with that of a peer that comes back after each drop, and give that peer
+-- the same block every time; the simulation found it.
 scheduleAll :: (Ord p) => Download p b -> (Download p b, [Output p b])
 scheduleAll d =
   let ks = Map.keys d.peers
       n = length ks
-      r = if n == 0 then 0 else d.turn `mod` n
-   in schedule (drop r ks <> take r ks) d {turn = d.turn + 1}
+      next = xorshift d.turn
+      r = if n == 0 then 0 else fromIntegral (next `mod` fromIntegral n)
+   in schedule (drop r ks <> take r ks) d {turn = next}
+
+-- | Marsaglia's xorshift64.
+xorshift :: Word64 -> Word64
+xorshift x0 =
+  let x1 = x0 `xor` (x0 `shiftL` 13)
+      x2 = x1 `xor` (x1 `shiftR` 7)
+   in x2 `xor` (x2 `shiftL` 17)
 
 -- | The @getdata@ part of @SendMessages@ for some peers.
 schedule :: (Ord p) => [p] -> Download p b -> (Download p b, [Output p b])
@@ -832,8 +849,15 @@ budgetFor ps d = case d.dmode of
     | otherwise -> 0
   Bulk
     | canServe ps.info && (preferred ps.info || numPreferred d == 0 || Map.null d.flying) ->
-        let room = d.prm.bulk.budget - committedBytes d
-         in max 0 (min (ps.limit - Seq.length ps.flights) (room `div` estimate d))
+        let committed = committedBytes d
+            room = d.prm.bulk.budget - committed
+            -- with nothing promised, one block may be asked for whatever
+            -- its expected size, or a budget smaller than a block would
+            -- stop the download
+            fits
+              | committed == 0 = max 1 (room `div` estimate d)
+              | otherwise = room `div` estimate d
+         in max 0 (min (ps.limit - Seq.length ps.flights) fits)
     | otherwise -> 0
 
 -- | Whether the reference node asks a peer for blocks in @SendMessages@.
@@ -980,6 +1004,10 @@ quietLimit ps d
 received :: (Ord p) => p -> BlockHash -> Maybe Int -> Int -> b -> Download p b -> (Download p b, [Output p b])
 received p h mh size b d0 =
   let asked = p `elem` flightsOf h d0
+      -- a block in flight has the height it was asked at
+      mh' = case mh of
+        Just _ -> mh
+        Nothing -> flightHeight h d0
       d1 = removeAll h (measure p h size d0)
       d =
         d1
@@ -987,7 +1015,7 @@ received p h mh size b d0 =
             -- the largest of late: it fades by 2% a block
             sizeMax = max size (d1.sizeMax * 49 `div` 50)
           }
-      onChain = case mh of
+      onChain = case mh' of
         Just ht | hashAt ht d == Just h -> Just ht
         _ -> Nothing
    in case onChain of
@@ -1102,8 +1130,13 @@ validated ht ok d0 = case IntMap.lookup ht d0.judging of
      in if ok
           then
             let d' = decay d {tip = max d.tip ht}
-                (d'', hb) = case src of
-                  Just p | not d.ibd -> announcer p d'
+                -- @BlockChecked@: valid, out of initial block download,
+                -- and no other block in flight, so that it is the best
+                (d'', hb) = case (src, hashAt ht d) of
+                  (Just p, Just h)
+                    | not d.ibd,
+                      Map.null (Map.delete h d.flying) ->
+                        announcer p d'
                   _ -> (d', [])
                 (d''', more) = release d''
                 (d4, sch) = scheduleAll d'''
@@ -1140,7 +1173,7 @@ announcer p d = case Map.lookup p d.peers of
                       [] -> Nothing
                 kept = maybe d.announcers (\v -> filter (/= v) d.announcers) victim
              in ( d {announcers = kept <> [p]},
-                  maybe [] (\v -> [HighBandwidth v False]) victim <> [HighBandwidth p True]
+                  HighBandwidth p True : maybe [] (\v -> [HighBandwidth v False]) victim
                 )
   _ -> (d, [])
 
@@ -1232,3 +1265,35 @@ filled p h ht c d
     first = case flightsOf h d of
       q : _ -> q == p
       [] -> True
+
+-- | The height at which a block in flight was asked for.
+flightHeight :: (Ord p) => BlockHash -> Download p b -> Maybe Int
+flightHeight h d = case flightsOf h d of
+  p : _ -> Map.lookup p d.peers >>= \ps -> case [f.height | f <- toList ps.flights, f.hash == h] of
+    ht : _ -> Just ht
+    [] -> Nothing
+  [] -> Nothing
+
+-- | What the machine keeps of a peer, in words, for the messages of tests.
+describePeer :: (Ord p) => p -> Download p b -> String
+describePeer p d = case Map.lookup p d.peers of
+  Nothing -> "unknown"
+  Just ps ->
+    unwords
+      [ "avail",
+        show (fmap (\a -> (a.common, a.top, a.enough)) ps.avail),
+        "lastCommon",
+        show ps.lastCommon,
+        "lacks",
+        show ps.lacks,
+        "limit",
+        show ps.limit,
+        "flights",
+        show (map (.height) (toList ps.flights)),
+        "prefix",
+        show d.prefix,
+        "committed",
+        show (committedBytes d),
+        "estimate",
+        show (estimate d)
+      ]

@@ -92,8 +92,10 @@ So in bulk mode:
 - **A memory budget.** Blocks handed over and not yet stored by the
   application, plus the expected size of every block in flight (the larger
   of the average and the largest of late), never pass the budget (256 MiB by
-  default). When the application falls behind, the node asks for less; it
-  never holds more than the budget of blocks the application has not taken.
+  default). When the application falls behind, the node asks for less. A
+  block larger than expected can take what waits past the budget by its
+  excess, and one block is always allowed when nothing is promised, so that
+  a budget smaller than a block still makes progress.
 - **Slow and stalling peers are shed quickly.** Peers send blocks in the
   order they were asked for, so the first block in a peer's queue is the
   next to come. If it does not come within four of that peer's own delivery
@@ -203,6 +205,14 @@ half an interval per other peer, 288, and 3 compact blocks per block.
 - **A fork whose work lies between that of the application's tip and that
   of the best header** is not fetched until it is the best chain; the
   reference nodes may fetch it from a peer that is on it.
+- **No compact blocks on the connections the node opens, yet.** The peer
+  manager says protocol version 70012 in its version, below the 70014 of
+  BIP 152, so the reference nodes neither offer compact blocks on those
+  connections nor are offered them; the machine asks for a compact block
+  only from a peer that offered them, as Bitcoin Core does. Tip mode then
+  fetches whole blocks. The compact block path is tested against the
+  simulated peers only, until the connections that the node opens are run
+  by the protocol machine, which says the version of the reference node.
 - **Direct fetch at the tip** asks for the blocks of a new announcement
   when they are at most 17 above the application's tip, where Bitcoin Core
   walks back from the announced block until it meets its active chain.
