@@ -322,10 +322,12 @@ measureTests impl = do
       withBulkNodes impl file height most $ \addrs ->
         forM_ [1 .. most] $ \k -> do
           mem <- newMemory net
-          withDownloadNode net (take k addrs) (memoryApplication mem) (\_ _ _ -> return ()) (params net) Bulk $
-            \t dl -> do
-              -- the headers first, so that the time is that of the blocks
-              _ <- waitForBest 300 t ((>= fromIntegral height) . (.height))
+          -- the headers first, and only then the downloader, so that the
+          -- time is that of the blocks
+          let synced t = void (waitForBest 300 t ((>= fromIntegral height) . (.height)))
+              none _ _ _ = return ()
+          withDownloadNodeAfter synced net (take k addrs) (memoryApplication mem) none (params net) Bulk $
+            \_ dl -> do
               start <- getCurrentTime
               cpu0 <- getCPUTime
               -- the window of the download in the eventlog, with +RTS -l
@@ -388,7 +390,21 @@ withDownloadNode ::
   Mode ->
   (TestNode -> Downloader -> IO a) ->
   IO a
-withDownloadNode net addrs app keep prm mode f =
+withDownloadNode = withDownloadNodeAfter (const (return ()))
+
+-- | 'withDownloadNode', with an action on the node before the downloader
+-- starts.
+withDownloadNodeAfter ::
+  (TestNode -> IO ()) ->
+  Network ->
+  [String] ->
+  ApplicationFor ->
+  (BlockHeight -> Block -> ByteString -> IO ()) ->
+  Params ->
+  Mode ->
+  (TestNode -> Downloader -> IO a) ->
+  IO a
+withDownloadNodeAfter first net addrs app keep prm mode f =
   -- No subscription of the test to the events of the node: one that is not
   -- read holds every block that the node publishes.
   withPublisher $ \pub ->
@@ -406,4 +422,5 @@ withDownloadNode net addrs app keep prm mode f =
                   startMode = mode,
                   logger = Logger {level = LevelError, source = "", push = \_ -> return ()}
                 }
+        first t
         withDownloader cfg (f t)

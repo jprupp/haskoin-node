@@ -259,7 +259,11 @@ park pk h size b raw = do
 
 -- | Let go of a copy of a block; the block goes with its last copy.
 letGo :: Parking -> BlockHash -> STM ()
-letGo pk h = modifyTVar' pk.blocks (Map.update (\x -> if x.copies <= 1 then Nothing else Just x {copies = x.copies - 1}) h)
+letGo pk h = modifyTVar' pk.blocks (Map.update one h)
+  where
+    one x
+      | x.copies <= 1 = Nothing
+      | otherwise = Just x {copies = x.copies - 1}
 
 -- | Take a block to hand it over, with all its copies: those still to be
 -- decided on are let go of, and find nothing.
