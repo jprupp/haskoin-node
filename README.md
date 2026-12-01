@@ -112,7 +112,9 @@ a full node.
 | Header sync     | Headers downloaded from one peer at a time, with a deadline per turn, connected to the chain with the most work, stored in RocksDB; new blocks followed whether peers announce them with headers or inventory, announcing peers asked at once, and peers polled after a quiet period |
 | Events          | Best header changes, sync completion, peer connections and every message received              |
 | Data requests   | Fetch blocks and transactions from a peer, with a timeout; every block checked against its header's Merkle root and witness commitment |
-| Inbound peers   | Listeners on TCP addresses or Unix sockets, a number of inbound slots, and when they are full the eviction of Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0 to make room; the handshake as the side that listens |
+| Inbound peers   | Listeners on TCP addresses or Unix sockets, a number of inbound slots, and when they are full the eviction of Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0 to make room |
+| Serving         | A peer that connects is served as the reference node of the network serves it, by that node's rules run as this node (`Haskoin.Node.Driver`): headers, blocks as the application stores them or without witness data, compact blocks (BIP 152), transactions, the mempool, announcements of new blocks and transactions, pings, fee filters; misbehaviour scored as that node scores it |
+| Application     | One record of functions (`Application`) for everything the node asks of the program that uses it: block bytes, transactions, the tip, validation verdicts; an implementation in memory for tests |
 | Protocol model  | Every outgoing message judged by a model of the node at the other end (Bitcoin Core 32.1 or Bitcoin Cash Node 29.2.0, from haskoin-core): what the node would punish is not sent, and a request it would drop fails at once |
 | Protection      | Strict parsing, per-command size limits, linear-time reads, back-pressure, bounded address pool, explicit handshake states, connect timeout |
 
@@ -120,11 +122,15 @@ a full node.
 
 - No block or transaction validation, and no mempool. Haskoin Store does this
   on top of the events.
-- Nothing is served yet to the peers that connect to the node: it completes
-  the handshake with them and answers their pings, and that is all.
-  [docs/full-peer.md](docs/full-peer.md) says what the node does on the
-  network and what it still does not.
-- No compact blocks, Bloom filters (BIP-37) or compact block filters (BIP-157).
+- The node validates nothing itself: an `Application` does, and the one that
+  comes with the package keeps blocks in memory and checks no script.
+- The connections that the node opens are not run by the rules of the
+  reference node yet, only those that it accepts: it does not announce its
+  blocks and transactions to the peers it connected to, and syncs headers
+  from one of them at a time. No address is given to a peer that asks.
+  [docs/full-peer.md](docs/full-peer.md) has the whole list.
+- No Bloom filters (BIP-37), compact block filters (BIP-157) or encrypted
+  transport (BIP-324).
 
 ## Installation
 
@@ -258,7 +264,8 @@ main =
                     logger = logger,
                     permissions = mempty,
                     listen = [],
-                    maxInbound = 0
+                    maxInbound = 0,
+                    application = noApplication btc
                   }
           withNode cfg $ \_node -> forever $
             receive events >>= \case
@@ -648,6 +655,43 @@ group, their ping time, their uptime and the network they come through, and
 the peer to go is the youngest of the network group with the most peers. When
 every peer is protected the newcomer is turned away.
 
+### Serving peers
+
+A peer that connects to the node is run by the protocol machine of the
+reference node of the network, from haskoin-core, as this node: what the
+node sends it, and when, is what Bitcoin Core or Bitcoin Cash Node would
+send. The machine needs answers that only the program has, and takes them
+from the `application` of the configuration, a record of functions:
+
+```haskell
+import Haskoin.Node.Application.Memory
+
+main = do
+  mem <- newMemory btcRegTest
+  let cfg' = cfg {listen = [listenOn addr], maxInbound = 114, application = memoryApplication mem}
+  withNode cfg' $ \node -> do
+    -- a block of the program's own: its header, then the block, then the news
+    _ <- nodeAddHeaders node [block.header]
+    _ <- memoryAddBlock mem block
+    nodeNewTip node [block.header]
+```
+
+| Field of `Application` | The node asks                                              |
+| ---------------------- | ---------------------------------------------------------- |
+| `serves`               | which service bits are honestly served; it advertises no more |
+| `tip`, `initialBlockDownload` | the tip of the validated chain, and whether it is catching up |
+| `blockStatus`, `blockBytes` | what the application has of a block, and its bytes as stored |
+| `acceptBlock`, `acceptTx` | to validate and keep what a peer sent, with the verdict of the reference node |
+| `transaction`, `knownTx`, `mempool`, `feeRate`, `minFeeRate` | the mempool |
+| `compactBlock`, `reconstruct`, `complete` | compact blocks; `Haskoin.Node.Compact` has the functions |
+
+`noApplication` serves nothing, and is the node of earlier releases.
+`memoryApplication` keeps blocks and transactions in memory and validates
+nothing: it is for tests. The program tells the node what changed with
+`nodeAddHeaders`, `nodeNewTip` and `nodeTxAccepted`. A block is sent to a peer
+that asks for it with its witness data as the bytes that `blockBytes` gave,
+without being parsed.
+
 ## Configuration
 
 | Field         | Meaning                                                                   |
@@ -666,6 +710,7 @@ every peer is protected the newcomer is turned away.
 | `logger`      | Where to log; see `withLogger`                                            |
 | `listen`      | Where to accept connections from other nodes: a `Listener` for each address, as `listenOn` makes; none, and the node accepts no connection |
 | `maxInbound`  | Inbound slots, next to `maxPeers`; when they are full a new peer evicts one or is turned away; see [Accepting connections](#accepting-connections) |
+| `application` | What the node asks of the program to serve its peers; `noApplication net` to serve nothing; see [Serving peers](#serving-peers) |
 | `permissions` | Permissions that the nodes of `peers` grant this node with `-whitelist` or `-whitebind`, for each node, such as `grants (Set.singleton PermMempool)`; see [What a peer allows](#what-a-peer-allows) |
 
 ## Module overview
@@ -674,7 +719,8 @@ every peer is protected the newcomer is turned away.
 
 | Part           | Contents                                                                    |
 | -------------- | --------------------------------------------------------------------------- |
-| Node           | `NodeConfig`, `NodeEvent`, `Node`, `withNode`, `withConnection`, `Listener`, `listenOn` |
+| Node           | `NodeConfig`, `NodeEvent`, `Node`, `withNode`, `withConnection`, `Listener`, `listenOn`, `nodeAddHeaders`, `nodeNewTip`, `nodeTxAccepted` |
+| Application    | `Application`, `ApplicationFor`, `noApplication`, `nullApplication`, `servedServices` |
 | Peers          | `Peer`, `PeerEvent`, `PeerException`, `sendMessage`, `judgeMessage`, `getBlocks`, `getTxs`, `getData`, `pingPeer`, `killPeer`, `newOwner`, `reservePeer`, `releasePeer`, `newPeer` |
 | Models of peers | `Judgement`, `Punishment`, `judgementText`, `expectsReject`, `Grants`, `grants`, `grantsFor`, `Permission`, `Permissions` |
 | Blocks         | `blockMutation`, `BlockMutation`, `witnessCheck`, `WitnessCheck`, `segWitHeight` |
@@ -703,6 +749,10 @@ Every module is exposed and can be imported on its own:
 | `Haskoin.Node.Chain.Sync`        | State machine that decides which peer to ask for headers, and when the chain is synced |
 | `Haskoin.Node.Chain.Database`    | Storage of headers in RocksDB                               |
 | `Haskoin.Node.Address`           | Parsing peer addresses, network groups, opening and accepting connections |
+| `Haskoin.Node.Application`       | Everything the node asks of the program that uses it, in one record |
+| `Haskoin.Node.Application.Memory` | An application in memory, for tests                        |
+| `Haskoin.Node.Driver`            | Runs the protocol machine of the reference node as this node, on one connection |
+| `Haskoin.Node.Compact`           | SipHash, short ids, making and rebuilding compact blocks    |
 | `Haskoin.Node.Eviction`          | The inbound slots of a node, and which inbound peer makes room when they are full |
 | `Haskoin.Node.Logger`            | Logging                                                     |
 
@@ -731,10 +781,18 @@ Every module is exposed and can be imported on its own:
 - Inbound peers are bounded by `maxInbound`. When the slots are full, the peer
   that makes room is chosen as the reference node of the network chooses it
   (`Haskoin.Node.Eviction`), so that an attacker who fills the slots cannot
-  push out the peers that are hard to imitate. The node keeps no list of
-  banned or discouraged addresses for inbound peers yet, and does not yet
-  know when a peer last sent a block or a transaction: those two protections
-  of the selection treat every peer alike.
+  push out the peers that are hard to imitate.
+- An inbound peer is judged by the rules of the reference node, run as this
+  node: Bitcoin Core discourages and drops a peer at its first offence,
+  Bitcoin Cash Node keeps a score and does so at 100. A discouraged host is
+  turned away while it would take the last inbound slot, and is the first to
+  be evicted; a banned one is turned away. Both lists are kept in memory and
+  forgotten when the node stops.
+- From an inbound peer, a payload with a wrong checksum or one that does not
+  parse does not end the connection by itself: the machine decides, as the
+  reference node does. A wrong magic or an oversized payload still does.
+- A `getdata` is answered one block at a time, so a peer cannot make the node
+  hold more than one block for it in memory.
 - A connection of the node to its own listener is closed on both ends: the
   version that arrives carries a nonce of the node.
 - A peer that sends a second version or verack, or does not complete the

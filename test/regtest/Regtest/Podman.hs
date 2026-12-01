@@ -25,6 +25,7 @@ module Regtest.Podman
     freezeNode,
     thawNode,
     cli,
+    misbehaviourLogged,
     hostAddress,
     nodeAddress,
     inboundAddress,
@@ -263,6 +264,14 @@ cli' secs c i args =
 -- | Call RPC method on node number @i@.
 cli :: Container -> Int -> [String] -> IO String
 cli = cli' 120
+
+-- | Whether node number @i@ wrote in its log that a peer misbehaved. Both
+-- nodes log the word when they punish a peer, with the category @net@ or
+-- without it.
+misbehaviourLogged :: Container -> Int -> IO Bool
+misbehaviourLogged c i = do
+  out <- exec c ["sh", "-c", "grep -c -i misbehav " <> dataDir i <> "/regtest/debug.log || true"]
+  return (filter (`elem` ['0' .. '9']) out /= "0")
 
 -- | Address of node number @i@ for other nodes in the container.
 nodeAddress :: Container -> Int -> String

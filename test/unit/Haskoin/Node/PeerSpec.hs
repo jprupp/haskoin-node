@@ -65,7 +65,8 @@ withPeerTestKnowing net known f = do
                   logger = logger,
                   lookupBlock = lookup_block,
                   bestBlock = return (genesisNode net),
-                  remote = testRemote net
+                  remote = testRemote net,
+                  drive = Nothing
                 }
         p <- newPeer cfg mailbox
         withAsync (peer cfg p inbox) $ \thread -> do
@@ -134,7 +135,8 @@ readAllocation size = do
               logger = logger,
               lookupBlock = \_ -> return Nothing,
               bestBlock = return (genesisNode btc),
-              remote = testRemote btc
+              remote = testRemote btc,
+              drive = Nothing
             }
     p <- newPeer cfg mailbox
     withAsync (peer cfg p inbox) $ \_ -> do
@@ -351,7 +353,8 @@ spec = do
                   logger = logger,
                   lookupBlock = \_ -> return Nothing,
                   bestBlock = return (genesisNode net),
-                  remote = testRemote net
+                  remote = testRemote net,
+                  drive = Nothing
                 }
         p <- newPeer cfg mailbox
         withAsync (peer cfg p inbox) $ \thread -> do

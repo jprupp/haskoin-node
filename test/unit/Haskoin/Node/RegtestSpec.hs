@@ -20,11 +20,13 @@
 module Haskoin.Node.RegtestSpec (spec) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVarIO)
 import Control.Exception (finally)
-import Control.Monad (forM_, replicateM_, void, when)
+import Control.Monad (forM_, forever, replicateM_, void, when)
 import Data.ByteString.Char8 qualified as C8
-import Data.List (intercalate, isInfixOf, isPrefixOf, tails)
+import Data.Char (isHexDigit)
+import Data.List (find, intercalate, isInfixOf, isPrefixOf, tails)
 import Data.Maybe (isJust, mapMaybe)
 import Data.Serialize (encode)
 import Data.Set qualified as Set
@@ -35,6 +37,7 @@ import Haskoin
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node
 import Haskoin.Node qualified as NC (NodeConfig (..))
+import Haskoin.Node.Application.Memory
 import Haskoin.Node.Peer.Remote (Facts (..), newRemote, predict)
 import Haskoin.Node.Peer.Remote qualified as Model (Remote (..))
 import Haskoin.Node.Test
@@ -97,6 +100,55 @@ withListeningNode c f = do
   let listening cfg = cfg {NC.listen = [listener], NC.maxInbound = 8}
   withTestNode (implNet c.impl) [] withConnection (listening . setTimeout 600) f
 
+-- | The node under test as a full node of the pod: it follows node 0
+-- through a connection that it opens, keeps the blocks of node 0 in memory
+-- as its application, and listens for the other nodes.
+withFullNode :: Container -> (TestNode -> Memory -> IO a) -> IO a
+withFullNode c f = do
+  mem <- newMemory net
+  listener <- inboundListener c 0
+  addr <- hostAddress c 0
+  let full cfg = cfg {NC.listen = [listener], NC.maxInbound = 8, NC.application = memoryApplication mem}
+  withTestNode net [addr] withConnection (full . setTimeout 600) $ \t ->
+    withAsync (follow t mem) $ \a -> link a >> f t mem
+  where
+    net = implNet c.impl
+
+-- | What an application does with a node that follows the headers: fetch
+-- the blocks of the best chain that it lacks from a peer that the node
+-- connected to, keep them, and tell the node of its new tip.
+follow :: TestNode -> Memory -> IO ()
+follow t mem = forever $ do
+  best <- chainGetBest t.node.chain
+  have <- memoryHas mem (headerHash best.header)
+  outbound <- filter (not . (.inbound)) <$> getPeers t.node.peerMgr
+  case outbound of
+    o : _ | not have -> do
+      missing <- lacking best []
+      forM_ (chunks 16 missing) $ \batch ->
+        getBlocks t.net 30 o.mailbox (map (headerHash . (.header)) batch) >>= \case
+          Just blocks -> do
+            mapM_ (memoryAddBlock mem) blocks
+            nodeNewTip t.node (map (.header) blocks)
+          Nothing -> return ()
+    _ -> return ()
+  threadDelay 100000
+  where
+    lacking bn acc = do
+      have <- memoryHas mem (headerHash bn.header)
+      if have
+        then return acc
+        else
+          chainGetBlock t.node.chain bn.header.prev >>= \case
+            Just parent -> lacking parent (bn : acc)
+            Nothing -> return (bn : acc)
+    chunks _ [] = []
+    chunks n xs = take n xs : chunks n (drop n xs)
+
+-- | The best block of node number @i@: the tip of the blocks it validated.
+bestOf :: Container -> Int -> IO BlockHash
+bestOf c i = fromString <$> cli c i ["getbestblockhash"]
+
 -- | The peers of node number @i@, as its @getpeerinfo@ prints them.
 peerInfo :: Container -> Int -> IO String
 peerInfo c i = cli c i ["getpeerinfo"]
@@ -104,6 +156,8 @@ peerInfo c i = cli c i ["getpeerinfo"]
 -- | What the node under test does for the nodes that connect to it.
 listenTests :: Impl -> Spec
 listenTests impl = do
+  let net = implNet impl
+
   it "completes the handshake with a node that connects to it" $ withMinedNode impl 1 $ \c ->
     withListeningNode c $ \t -> do
       void $ cli c 0 ["addnode", inboundAddress 0, "onetry"]
@@ -123,6 +177,55 @@ listenTests impl = do
       threadDelay 3000000
       info' <- peerInfo c 0
       info' `shouldSatisfy` ("haskoin" `isInfixOf`)
+
+  it "serves its chain to a node that has none, and its new blocks after that" $
+    withMinedNode impl 130 $ \c ->
+      withFullNode c $ \t mem -> do
+        tip <- waitForTip c 0 t
+        eventually 60 "the blocks of node 0 in memory" ((== 130) <$> memoryHeight mem)
+        -- node 1 knows nobody but the node under test
+        startNode c 1 []
+        void $ cli c 1 ["addnode", inboundAddress 0, "onetry"]
+        eventually 120 "node 1 to have the chain" ((== headerHash tip.header) <$> bestOf c 1)
+        -- at the tip: a block found by node 0 reaches node 1 through this node
+        _ <- mine c 0 1
+        tip' <- bestOf c 0
+        eventually 60 "node 1 to have the new block" ((== tip') <$> bestOf c 1)
+        _ <- mine c 0 3
+        tip'' <- bestOf c 0
+        eventually 60 "node 1 to have three more blocks" ((== tip'') <$> bestOf c 1)
+        -- and node 1 still has this node for a peer, with nothing against it
+        info <- peerInfo c 1
+        info `shouldSatisfy` ("haskoin" `isInfixOf`)
+        banned <- cli c 1 ["listbanned"]
+        filter (`notElem` (" \n\r\t" :: String)) banned `shouldBe` "[]"
+        misbehaviourLogged c 1 `shouldReturn` False
+
+  it "relays a transaction to a node that connected to it" $ withContainer impl $ \c -> do
+    startNode c 0 []
+    let wallet args = cli c 0 ("-rpcwallet=w" : args)
+    void $ cli c 0 ["createwallet", "w"]
+    addr <- wallet ["getnewaddress"]
+    void $ mineTo c 0 101 addr
+    withFullNode c $ \t mem -> do
+      tip <- waitForTip c 0 t
+      eventually 60 "the blocks of node 0 in memory" ((== 101) <$> memoryHeight mem)
+      startNode c 1 []
+      void $ cli c 1 ["addnode", inboundAddress 0, "onetry"]
+      eventually 120 "node 1 to have the chain" ((== headerHash tip.header) <$> bestOf c 1)
+      Just source <- find (not . (.inbound)) <$> getPeers t.node.peerMgr
+      txid <- filter isHexDigit <$> wallet ["sendtoaddress", mineAddress, "1"]
+      let wanted = fromString txid
+      receiveWithin 60 "transaction announcement" t.events $ \case
+        PeerEvent (PeerMessage p (MInv (Inv ivs)))
+          | p == source.mailbox && any ((== wanted) . TxHash . (.invHash)) ivs -> Just ()
+        _ -> Nothing
+      Just [tx] <- getTxs net 10 source.mailbox [wanted]
+      -- the application takes the transaction, and tells the node
+      memoryAddTx mem tx `shouldReturn` True
+      nodeTxAccepted t.node tx
+      eventually 90 "node 1 to have the transaction" ((txid `isInfixOf`) <$> cli c 1 ["getrawmempool"])
+      misbehaviourLogged c 1 `shouldReturn` False
 
 -- | How the node under test follows the chain of the nodes.
 chainTests :: Impl -> Spec

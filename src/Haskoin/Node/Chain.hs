@@ -80,6 +80,11 @@ module Haskoin.Node.Chain
     Chain,
     withChain,
     chainRunHeaders,
+    HeadersCheck (..),
+    HeadersOutcome (..),
+    chainCheckHeaders,
+    chainCommitHeaders,
+    chainLocator,
     chainGetBlock,
     chainGetBest,
     chainGetAncestor,
@@ -103,6 +108,7 @@ import Control.Concurrent.STM
 import Control.Monad (filterM, unless, void, when)
 import Data.Function (on)
 import Data.Functor ((<&>))
+import Data.List (isPrefixOf)
 import Data.List.NonEmpty qualified as NE
 import Data.Maybe (isJust, isNothing)
 import Data.String.Conversions (cs)
@@ -111,7 +117,14 @@ import Data.Time.Clock
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Database.RocksDB (ColumnFamily, DB)
 import Haskoin
-import Haskoin.Node.Chain.Database (ChainDB (..), initChainDB, runHeaders)
+import Haskoin.Node.Chain.Database
+  ( ChainDB (..),
+    HeadersCheck (..),
+    HeadersOutcome (..),
+    initChainDB,
+    runHeaders,
+    tryHeaders,
+  )
 import Haskoin.Node.Chain.Sync
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
@@ -150,6 +163,8 @@ data ChainMessage
     ChainPeerDisconnected !Peer
   | -- | periodic tick to check for timeouts and quiet periods
     ChainPing
+  | -- | store headers that were checked, and reply when it is done
+    ChainCommit !HeadersCheck !(Listen ())
   | -- | reply once every previous message has been handled
     ChainSyncMsg !(Listen ())
 
@@ -255,6 +270,7 @@ chainMessage ch = \case
   ChainHeaders p hs -> whenConnected ch p (processHeaders ch p hs)
   ChainBlocksAnnounced p bhs -> whenConnected ch p (processAnnouncement ch p bhs)
   ChainPing -> checkSync ch
+  ChainCommit chk r -> commitHeaders ch chk >> atomically (r ())
   ChainSyncMsg r -> atomically (r ())
 
 -- | Ignore messages from peers that are not connected, or that are being
@@ -464,6 +480,65 @@ isSyncing ch p =
   getStatus ch p <&> \case
     Just (Syncing _ _) -> True
     _ -> False
+
+-- | Check a run of headers against the chain and store nothing. Any thread
+-- may call it: it only reads the database.
+chainCheckHeaders :: Chain -> [BlockHeader] -> IO HeadersCheck
+chainCheckHeaders ch hs = case hs of
+  [] -> return HeadersCheck {outcome = HeadersUnconnected, fresh = []}
+  first : _
+    | not (chained hs) -> bad HeadersDisordered
+    | not (all (isValidPOW net) hs) -> bad HeadersBadProofOfWork
+    | otherwise ->
+        chainGetBlock ch first.prev >>= \case
+          Nothing -> bad HeadersUnconnected
+          Just _ -> do
+            now <- getCurrentTime
+            let timestamp = floor (utcTimeToPOSIXSeconds now)
+            (result, added, _) <- tryHeaders (configDB ch.config) (connectBlocks net timestamp hs)
+            -- The trial stores every header that it connects, also one that
+            -- the database has: only the others are new.
+            fresh <- filterM (fmap isNothing . chainGetBlock ch . headerHash . (.header)) added
+            return $ case result of
+              Right (lst : _) -> HeadersCheck {outcome = HeadersConnect lst, fresh}
+              Right [] -> HeadersCheck {outcome = HeadersUnconnected, fresh = []}
+              Left e
+                | "Invalid header timestamp" `isPrefixOf` e -> HeadersCheck {outcome = HeadersTooEarly e, fresh}
+                | otherwise -> HeadersCheck {outcome = HeadersBad e, fresh}
+  where
+    net = ch.config.net
+    bad o = return HeadersCheck {outcome = o, fresh = []}
+    chained (a : b : rest) = headerHash a == b.prev && chained (b : rest)
+    chained _ = True
+
+-- | Store the new headers of a check, and publish the best block if they
+-- change it. The chain process does the writing, after everything it was
+-- sent before; the call returns when it is done.
+chainCommitHeaders :: Chain -> HeadersCheck -> IO ()
+chainCommitHeaders ch chk
+  | null chk.fresh = return ()
+  | otherwise = ChainCommit chk `query` ch.mailbox
+
+-- | Store checked headers; runs in the chain process. Headers checked by
+-- two connections at once are stored one after the other: a node says the
+-- same of a header whoever checks it, and the best block is chosen again
+-- from the one stored now.
+commitHeaders :: Chain -> HeadersCheck -> IO ()
+commitHeaders ch chk = do
+  before <- withDB ch getBestBlockHeader
+  let after = foldl chooseBest before chk.fresh
+  withDB ch $ do
+    addBlockHeaders chk.fresh
+    when (after /= before) $ setBestBlockHeader after
+  now <- getCurrentTime
+  update ch (touchSync now)
+  when (before.header /= after.header) $ chainEvent ch (ChainBestBlock after)
+  syncNotif ch
+
+-- | The locator of a block: the hashes that a @getheaders@ for what comes
+-- after it carries. Empty for a block whose ancestors the chain lacks.
+chainLocator :: Chain -> BlockNode -> IO [BlockHash]
+chainLocator ch bn = either (const []) id <$> withDB ch (blockLocator bn)
 
 -- | Validate and store a run of headers, and publish the best block if it
 -- changed. Returns the node of the last header.

@@ -434,7 +434,8 @@ withTestNode net peers connect modify f =
                     logger = logger,
                     permissions = mempty,
                     listen = [],
-                    maxInbound = 0
+                    maxInbound = 0,
+                    application = noApplication net
                   }
           withNode (modify cfg) $ \n ->
             f TestNode {node = n, events = sub, net = net}

@@ -32,6 +32,7 @@ Time and randomness are inputs of the transitions, never read inside them.
 | Peer manager | `Haskoin.Node.PeerMgr.peerManager` | the list of connections and their `PeerState`, the address book |
 | Connect loop | `withConnectLoop` | nothing: sends `Connect` |
 | Listeners | `withListeners`, one per `Listener` of the configuration | the listening socket: sends `Accepted` |
+| Driven peer | `Haskoin.Node.Peer.drivenSession`, in place of the peer writer on a connection that a peer opened | the socket's write side and the state of the protocol machine of the connection |
 | Chain | `Haskoin.Node.Chain` | the header database, `ChainState` |
 | Router | `Haskoin.Node.peerEvents` | its `Router`: the order of each peer's events |
 | Chain events | `Haskoin.Node.chainEvents` | nothing: forwards |
@@ -67,6 +68,44 @@ taken, and the process never ended. **Now** the process races its
 connection against `closing`, so it stops at once, and the peer manager
 cancels the thread if it is still there after a timeout (see Peer manager).
 `killPeer` no longer waits for messages queued before it.
+
+## Driven connections
+
+A connection that a peer opened is run by the protocol machine of the
+reference node (`Haskoin.Node.Driver`). The state of the machine belongs to
+one thread, the driven peer, which is the only one to step it and the only
+one to write to the socket. It waits on three things in one transaction: the
+mailbox of the peer process, a queue of four frames that the reader fills,
+and a timer of 100 ms. Whatever comes first is given to the machine, so the
+machine sees the messages of the peer, the news of the node and the ticks in
+one order, and there is nothing to race.
+
+A step reads the headers and calls the application before it runs the
+machine, and writes afterwards. What it read may be old by the time the
+machine has answered: a block can become the tip in between. The answer is
+then the one that the node would have given a moment earlier, which is an
+answer that the reference node could give too; no state of the node depends
+on it.
+
+Three things are shared between driven connections:
+
+- **The headers.** A check (`chainCheckHeaders`) only reads. Storing
+  (`chainCommitHeaders`) is a message to the chain process, the only writer
+  of the database, and the caller waits for it. Two connections that check
+  the same headers at once both store them; the second write stores what is
+  there, and the best block is chosen again from what the database holds
+  when each is stored.
+- **The summaries** (`Shared`): what each connection counts for the others,
+  in one `TVar` that each writes after its own step. A step reads the
+  summaries of the others as they were when it began.
+- **The application.** Its functions are called from the thread of each
+  connection, several at a time: it has to be safe for that.
+
+The peer manager hears of a driven connection through `PeerReport` messages
+in its mailbox: the version, the end of the handshake, a ping measured, a
+punishment, the end of the connection. It keeps its own state of the
+connection from them, and its clock only makes sure that a connection that
+was told to close does.
 
 ## Remote model
 

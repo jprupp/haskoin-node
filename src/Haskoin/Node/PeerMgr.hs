@@ -29,6 +29,11 @@
 -- reference node of the network would evict ("Haskoin.Node.Eviction"). The
 -- connections that the node opens and those it accepts are counted apart.
 --
+-- A connection that a peer opened is run by the protocol machine of the
+-- reference node ("Haskoin.Node.Driver"), when the configuration has a
+-- backend for it: the machine sends the handshake and the pings and serves
+-- the peer, and reports to the peer manager, which only keeps the books.
+--
 -- The static peers of the configuration are the peers that the operator
 -- trusts, and they are kept: never rotated, tried again within seconds
 -- when their connection ends, for as long as it takes, and with a slot
@@ -114,6 +119,7 @@ module Haskoin.Node.PeerMgr
     peerMgrVerAck,
     peerMgrSync,
     peerMgrThen,
+    peerMgrNotify,
     getPeers,
     getOnlinePeer,
     ticklePeer,
@@ -135,7 +141,11 @@ import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.Function (on)
 import Data.List (find, sort)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Serialize (encode)
 import Data.String.Conversions (cs)
 import Data.Time.Clock
@@ -153,6 +163,7 @@ import Haskoin.Node.Address
     toHostService,
     toSockAddr,
   )
+import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Eviction
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
@@ -162,7 +173,7 @@ import Haskoin.Node.PeerMgr.Addresses
 import Haskoin.Node.PeerMgr.Handshake
 import Haskoin.Node.PeerMgr.Lifecycle
 import NQE
-import Network.Socket (SockAddr)
+import Network.Socket (SockAddr (..))
 import System.Random (randomIO, randomRIO)
 
 -- | Configuration of the peer manager. "Haskoin.Node" builds it from the
@@ -212,7 +223,13 @@ data PeerMgrConfig = PeerMgrConfig
     -- 'Haskoin.Node.Eviction.selectNodeToEvict' picks, or is turned away.
     -- 'Haskoin.Node.Eviction.connectionLimits' gives the number that a
     -- reference node has for its @-maxconnections@.
-    maxInbound :: !Int
+    maxInbound :: !Int,
+    -- | What the connections that the protocol machine of this node runs
+    -- ask of the rest of the node ("Haskoin.Node.Driver"): today the ones
+    -- that peers open. The peer manager answers @ownNonce@ and @addresses@
+    -- itself, whatever is given here. With 'Nothing' no machine runs, and a
+    -- peer that connects gets the handshake and the pings only.
+    backend :: !(Maybe Backend)
   }
 
 -- | Handle to a running peer manager. Obtain one with 'withPeerMgr', or from
@@ -236,8 +253,25 @@ data PeerMgr = PeerMgr
     told :: !(TVar Connected),
     -- | key of the network groups of the eviction candidates, which peers
     -- must not know, drawn when the manager starts
-    groupKey :: !Word64
+    groupKey :: !Word64,
+    -- | the number of the next connection that a machine runs
+    counter :: !(TVar Int),
+    -- | the hosts that a machine said to discourage, which are turned away
+    -- when the inbound slots are nearly full and evicted first
+    discouraged :: !(TVar (Set HostKey)),
+    -- | the hosts that a machine said to ban, and until when
+    banned :: !(TVar (Map HostKey UTCTime))
   }
+
+-- | The host of an address, without its port. A Unix socket has none, and
+-- is never banned.
+type HostKey = Either Word32 (Word32, Word32, Word32, Word32)
+
+hostKey :: SockAddr -> Maybe HostKey
+hostKey = \case
+  SockAddrInet _ h -> Just (Left h)
+  SockAddrInet6 _ _ h _ -> Just (Right h)
+  SockAddrUnix _ -> Nothing
 
 -- | How well connected the node is, as its log says at the level of
 -- information. Peers come and go all the time, and a line for each change
@@ -252,6 +286,10 @@ data PeerMgrMessage
     Connect !SockAddr
   | -- | a peer connected to a listener, from this address
     Accepted !SockAddr !WithConnection
+  | -- | the protocol machine of a connection reports
+    PeerReport !Peer !Report
+  | -- | news for the protocol machine of every connection that has one
+    Broadcast !Notice
   | -- | check the timers of a peer
     CheckPeer !Peer
   | -- | a peer process stopped, with the exception that stopped it
@@ -300,7 +338,12 @@ data OnlinePeer = OnlinePeer
     configured :: !Bool,
     -- | whether the peer opened the connection. Such a peer may serve
     -- nothing: its version says what it offers.
-    inbound :: !Bool
+    inbound :: !Bool,
+    -- | when the peer last sent a block that the application took as new,
+    -- and a transaction that its mempool took; known only of the
+    -- connections that a protocol machine runs
+    lastBlock :: !(Maybe UTCTime),
+    lastTx :: !(Maybe UTCTime)
   }
 
 instance Eq OnlinePeer where
@@ -358,6 +401,9 @@ withPeerMgr cfg action = do
     configured <- newTVarIO []
     told <- newTVarIO NoPeers
     groupKey <- randomIO
+    counter <- newTVarIO 0
+    discouraged <- newTVarIO Set.empty
+    banned <- newTVarIO Map.empty
     let mgr =
           PeerMgr
             { config = cfg,
@@ -368,7 +414,10 @@ withPeerMgr cfg action = do
               peers = peers,
               configured = configured,
               told = told,
-              groupKey = groupKey
+              groupKey = groupKey,
+              counter = counter,
+              discouraged = discouraged,
+              banned = banned
             }
     withAsync (peerManager mgr inbox) $ \a ->
       withConnectLoop mgr (withListeners mgr (link a >> action mgr))
@@ -429,12 +478,20 @@ dispatch mgr = \case
   CheckPeer p -> do
     now <- getCurrentTime
     nonce <- randomIO
-    peerInput mgr p (Tick now nonce)
+    -- The machine of a driven connection has the timers of the reference
+    -- node and pings by itself: the clock of the peer manager only sees
+    -- to it that a connection that was told to close does.
+    leaving <- maybe False (isLeaving . (.state)) <$> getOnlinePeer mgr p
+    when (not p.driven || leaving) $ peerInput mgr p (Tick now nonce)
   PeerPing p n -> MPong (Pong n) `sendMessage` p
   PeerAddrs p nas -> relayedAddresses mgr p nas
   ManagerBest h -> atomically $ writeTVar mgr.best h
   Connect sa -> connectPeer mgr sa
   Accepted sa conn -> acceptPeer mgr sa conn
+  PeerReport p r -> peerReport mgr p r
+  Broadcast n -> do
+    ops <- readTVarIO mgr.peers
+    forM_ ops $ \o -> when (o.mailbox.driven && isOnline o.state) $ Tell n `send` o.mailbox.mailbox
   PeerDied a e -> peerDied mgr a e
   Sync r -> atomically (r ())
 
@@ -454,9 +511,10 @@ peerInput mgr p input = do
   forM_ result $ \(o, actions) -> forM_ actions (perform o)
   where
     perform o = \case
-      ReplyVerAck -> do
+      ReplyVerAck -> unless p.driven $ do
         -- The side that listens sends its version when it has the version
-        -- of the peer, and its verack after it.
+        -- of the peer, and its verack after it. A protocol machine sends
+        -- both by itself.
         when o.inbound $ do
           ver <- ourVersion mgr o.address o.nonce
           MVersion ver `sendMessage` p
@@ -466,7 +524,7 @@ peerInput mgr p input = do
         logDebug mgr.config.logger ("Connected to peer " <> p.label)
         publish (PeerConnected p) mgr.config.pub
         logConnectedPeers mgr
-      SendPing n -> MPing (Ping n) `sendMessage` p
+      SendPing n -> unless p.driven $ MPing (Ping n) `sendMessage` p
       Disconnect r -> do
         logWarn
           mgr.config.logger
@@ -552,6 +610,9 @@ connectionOutcome st e =
   case (st.stage, peerException =<< e) of
     (Disconnecting TooOld _, _) -> Disconnected
     (Disconnecting Evicted _, _) -> Disconnected
+    (Disconnecting (ByNode r _) _, _)
+      | r `elem` [P.ProtocolViolation, P.Misbehaviour] -> Misbehaved
+      | otherwise -> Disconnected
     (Disconnecting (Rejected _) _, _) -> Misbehaved
     (Disconnecting _ _, _) -> Failed
     (_, Just ConnectionClosed)
@@ -696,7 +757,7 @@ launchPeer mgr sa inbound configured granted conn = do
       (addrNet, local) = seenAs sa
       opened = floor (utcTimeToPOSIXSeconds now * 1000000)
       model = newRemoteOf (not inbound) net granted addrNet local opened seed
-      pc =
+      pc0 =
         PeerConfig
           { pub = mgr.config.pub,
             net = net,
@@ -705,8 +766,24 @@ launchPeer mgr sa inbound configured granted conn = do
             logger = withSource "Peer" mgr.config.logger,
             lookupBlock = mgr.config.lookupBlock,
             bestBlock = mgr.config.bestBlock,
-            remote = model
+            remote = model,
+            drive = Nothing
           }
+  -- The protocol machine runs the connections that peers open. Those that
+  -- the node opens are still run by the peer manager and the chain.
+  key <- atomically (stateTVar mgr.counter (\n -> (n, n + 1)))
+  let driven b =
+        Drive
+          { backend = b {ownNonce = isOwnNonce mgr, addresses = addressesToGive mgr},
+            key = key,
+            role = RoleInbound,
+            peerNetwork = addrNet,
+            peerIsLocal = local,
+            report = \q r -> PeerReport q r `send` mgr.mailbox
+          }
+      pc
+        | inbound = pc0 {drive = driven <$> mgr.config.backend}
+        | otherwise = pc0
   (inbox, mailbox) <- newMailbox
   p <- newPeer pc mailbox
   a <- mgr.supervisor `addChild` withHousekeeping mgr p (peer pc p inbox)
@@ -719,10 +796,51 @@ launchPeer mgr sa inbound configured granted conn = do
           mailbox = p,
           nonce = nonce,
           configured = configured,
-          inbound = inbound
+          inbound = inbound,
+          lastBlock = Nothing,
+          lastTx = Nothing
         }
         : x
   return (p, nonce)
+
+-- | Whether a nonce is that of the version of a connection that this node
+-- opened and whose handshake is not complete: a version that carries it
+-- comes from this node itself.
+isOwnNonce :: PeerMgr -> Word64 -> IO Bool
+isOwnNonce mgr n = any own <$> readTVarIO mgr.peers
+  where
+    own o = not o.inbound && o.nonce == n && not (isOnline o.state)
+
+-- | The addresses to give a peer that asks for some. The address book does
+-- not say yet which of its addresses are good enough to pass on, so none
+-- is given: this function is the place where a port of the address manager
+-- of the reference nodes will answer.
+addressesToGive :: PeerMgr -> IO [NetworkAddressV2]
+addressesToGive _ = return []
+
+-- | Take the report of a protocol machine.
+peerReport :: PeerMgr -> Peer -> Report -> IO ()
+peerReport mgr p r = do
+  now <- getCurrentTime
+  host <- (>>= hostKey . (.address)) <$> getOnlinePeer mgr p
+  case r of
+    SawVersion v -> peerInput mgr p (GotHandshake now (GotVersion v))
+    Handshaken -> peerInput mgr p (GotHandshake now GotVerAck)
+    Pinged rtt -> peerInput mgr p (Measured (fromIntegral rtt / 1000000))
+    SentBlock -> touch (\o -> o {lastBlock = Just now})
+    SentTx -> touch (\o -> o {lastTx = Just now})
+    Scored n c ->
+      logWarn mgr.config.logger ("Peer " <> p.label <> " misbehaved (" <> cs (show n) <> "): " <> c.reason)
+    Shunned c -> do
+      logWarn mgr.config.logger ("Discouraging peer " <> p.label <> ": " <> c.reason)
+      forM_ host $ \h -> atomically (modifyTVar' mgr.discouraged (Set.insert h))
+    BannedFor secs c -> do
+      logWarn mgr.config.logger ("Banning peer " <> p.label <> ": " <> c.reason)
+      forM_ host $ \h ->
+        atomically (modifyTVar' mgr.banned (Map.insert h (fromIntegral secs `addUTCTime` now)))
+    Closing why c -> peerInput mgr p (Closed now why c.reason)
+  where
+    touch f = atomically . modifyTVar' mgr.peers $ map (\o -> if o.mailbox == p then f o else o)
 
 -- | Decide on a connection that a listener accepted, as the reference node
 -- of the network does ('admitInbound'): keep it while there is a free
@@ -733,14 +851,20 @@ launchPeer mgr sa inbound configured granted conn = do
 acceptPeer :: PeerMgr -> SockAddr -> WithConnection -> IO ()
 acceptPeer mgr sa conn = do
   ops <- readTVarIO mgr.peers
-  let open = filter (not . leaving) ops
+  now <- getCurrentTime
+  shunned <- readTVarIO mgr.discouraged
+  bans <- readTVarIO mgr.banned
+  let open = filter (not . isLeaving . (.state)) ops
       count = length (filter (.inbound) ops)
-      candidates = map (evictionCandidate mgr.groupKey) open
-  case admitInbound (evictionRules mgr.config.net) mgr.config.maxInbound count False False False candidates of
+      candidates = map (evictionCandidate mgr.groupKey shunned) open
+      host = hostKey sa
+      banned = maybe False (> now) (host >>= (`Map.lookup` bans))
+      discouraged = maybe False (`Set.member` shunned) host
+      rules = evictionRules mgr.config.net
+  case admitInbound rules mgr.config.maxInbound count False banned discouraged candidates of
     Admit -> keep
     AdmitEvicting p -> do
       logInfo mgr.config.logger ("Evicting peer " <> p.label <> " to make room for " <> cs (show sa))
-      now <- getCurrentTime
       peerInput mgr p (Evict now)
       keep
     refused -> do
@@ -751,9 +875,12 @@ acceptPeer mgr sa conn = do
     keep = do
       logDebug mgr.config.logger ("Connection from " <> cs (show sa) <> " accepted")
       void (launchPeer mgr sa True False mempty conn)
-    leaving o = case o.state.stage of
-      Disconnecting _ _ -> True
-      _ -> False
+
+-- | Whether a connection was told to close.
+isLeaving :: PeerState -> Bool
+isLeaving st = case st.stage of
+  Disconnecting _ _ -> True
+  _ -> False
 
 -- | The selection of the node whose network this is.
 evictionRules :: Network -> EvictionRules
@@ -761,23 +888,23 @@ evictionRules net = case net.chain of
   BitcoinCash -> BchnEviction
   Bitcoin -> CoreEviction
 
--- | What the eviction knows of a connection. The times of the last block and
--- transaction are not kept yet, and count as never.
-evictionCandidate :: Word64 -> OnlinePeer -> Candidate Peer
-evictionCandidate key o =
+-- | What the eviction knows of a connection, with the hosts that are
+-- discouraged.
+evictionCandidate :: Word64 -> Set HostKey -> OnlinePeer -> Candidate Peer
+evictionCandidate key shunned o =
   Candidate
     { peer = o.mailbox,
       connected = floor (utcTimeToPOSIXSeconds o.state.connected),
       minPing = case o.state.pings of
         [] -> maxBound
         ps -> floor (minimum ps * 1000000),
-      lastBlockTime = 0,
-      lastTxTime = 0,
+      lastBlockTime = maybe 0 (floor . utcTimeToPOSIXSeconds) o.lastBlock,
+      lastTxTime = maybe 0 (floor . utcTimeToPOSIXSeconds) o.lastTx,
       relevantServices = maybe False full (stageVersion o.state),
       relayTxs = maybe True (.relay) (stageVersion o.state),
       bloomFilter = False,
       keyedNetGroup = keyedGroup key (netGroup o.address),
-      preferEvict = False,
+      preferEvict = maybe False (`Set.member` shunned) (hostKey o.address),
       isLocal = local,
       network = addrNet,
       noBan = False,
@@ -830,6 +957,11 @@ getPeers mgr = filter (isOnline . (.state)) <$> readTVarIO mgr.peers
 -- check its 'state'.
 getOnlinePeer :: PeerMgr -> Peer -> IO (Maybe OnlinePeer)
 getOnlinePeer mgr p = find ((== p) . (.mailbox)) <$> readTVarIO mgr.peers
+
+-- | Give news to the protocol machine of every online connection that has
+-- one: a new tip of the application, a transaction that its mempool took.
+peerMgrNotify :: PeerMgr -> Notice -> IO ()
+peerMgrNotify mgr n = Broadcast n `send` mgr.mailbox
 
 -- | Tell the peer manager the height of the best block.
 peerMgrBest :: PeerMgr -> BlockHeight -> IO ()

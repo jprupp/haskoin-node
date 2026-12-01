@@ -50,12 +50,14 @@ module Haskoin.Node.Block
     blockMutation,
     witnessCheck,
     segWitHeight,
+    decodeBlock,
   )
 where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
-import Data.Serialize (encode)
+import Control.Monad (guard)
+import Data.Serialize (encode, get, isEmpty, runGet)
 import Haskoin
 
 -- | Why a block is not the one its header commits to. The names follow the
@@ -221,3 +223,18 @@ isCoinbase tx = case tx.inputs of
 -- | Size of a transaction serialized without its witness.
 strippedSize :: Tx -> Int
 strippedSize tx = B.length (encode tx {witness = []})
+
+-- | Read the bytes of a block as the reference node of the network reads
+-- them: with 'getNetworkTx' for its transactions. On a network without
+-- SegWit a transaction has the old format only. The reader of haskoin-core
+-- that knows no network would take some of those bytes for a transaction
+-- with a witness, where Bitcoin Cash Node reads a transaction with no
+-- inputs, and would give it another id. Every block and transaction that a
+-- peer sends is read this way by 'getMessage'; this is the same reading for
+-- the bytes that an application stores. 'Nothing' when they are no block,
+-- or when bytes are left over.
+decodeBlock :: Network -> ByteString -> Maybe Block
+decodeBlock net bytes =
+  either (const Nothing) Just (runGet (block <* (isEmpty >>= guard)) bytes)
+  where
+    block = Block <$> get <*> getVarIntList (getNetworkTx net)

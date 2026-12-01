@@ -32,12 +32,19 @@ module Haskoin.Node.Chain.Database
   ( ChainDB (..),
     initChainDB,
     runHeaders,
+    tryHeaders,
+    HeadersCheck (..),
+    HeadersOutcome (..),
   )
 where
 
 import Control.Monad (guard, unless, when)
+import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Reader (ReaderT (..))
+import Control.Monad.Trans.State.Strict (StateT (..), gets, modify')
 import Data.ByteString qualified as B
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Serialize (Serialize (..), getWord8, putWord8)
 import Data.Word (Word32)
@@ -122,6 +129,73 @@ instance BlockHeaders HeadersIO where
       op c bn = case c.cf of
         Nothing -> insertOp (nodeKey bn) bn
         Just cf -> insertOpCF cf (nodeKey bn) bn
+
+-- | Run header functions of haskoin-core against the database without
+-- writing to it: what they read comes from the database, and what they
+-- store is kept apart and returned, the headers in the order they were
+-- added and the best block if it was set.
+--
+-- A connection uses it to learn what a peer's headers are worth before
+-- anything is kept: the reference nodes store the headers of a peer only
+-- once they know that the chain has enough work, and a function that stored
+-- as it validated could not wait for that decision.
+tryHeaders ::
+  forall a. ChainDB -> (forall n. (BlockHeaders n) => n a) -> IO (a, [BlockNode], Maybe BlockNode)
+tryHeaders c action = case (action :: Trial HeadersIO a) of
+  Trial t -> case runStateT t Pending {nodes = Map.empty, added = [], newBest = Nothing} of
+    HeadersIO r -> do
+      (a, p) <- runReaderT r c
+      return (a, reverse p.added, p.newBest)
+
+-- | What a trial run would have stored.
+data Pending = Pending
+  { nodes :: !(Map BlockHash BlockNode),
+    -- | the newest first
+    added :: ![BlockNode],
+    newBest :: !(Maybe BlockNode)
+  }
+
+-- | The monad of 'tryHeaders', over any store of headers that it reads.
+newtype Trial m a = Trial (StateT Pending m a)
+  deriving newtype (Functor, Applicative, Monad)
+
+instance (BlockHeaders m) => BlockHeaders (Trial m) where
+  addBlockHeader bn = Trial . modify' $ \p ->
+    p {nodes = Map.insert (headerHash bn.header) bn p.nodes, added = bn : p.added}
+  getBlockHeader bh = Trial $ do
+    pending <- gets (Map.lookup bh . (.nodes))
+    maybe (lift (getBlockHeader bh)) (return . Just) pending
+  getBestBlockHeader = Trial $ gets (.newBest) >>= maybe (lift getBestBlockHeader) return
+  setBestBlockHeader bn = Trial . modify' $ \p -> p {newBest = Just bn}
+  addBlockHeaders = mapM_ addBlockHeader
+
+-- | What a run of headers is worth, as the reference nodes tell the cases
+-- apart, in the order they check them.
+data HeadersOutcome
+  = -- | they are valid and follow a header that the chain has; holds the
+    -- node of the last one
+    HeadersConnect !BlockNode
+  | -- | the first does not follow a header that the chain has
+    HeadersUnconnected
+  | -- | they do not follow one another
+    HeadersDisordered
+  | -- | one does not meet the target that it states
+    HeadersBadProofOfWork
+  | -- | one has a time too far ahead of the clock, and may be valid later
+    HeadersTooEarly !String
+  | -- | one is invalid, for this reason
+    HeadersBad !String
+  deriving stock (Eq, Show)
+
+-- | The result of 'Haskoin.Node.Chain.chainCheckHeaders': the outcome, and
+-- what 'Haskoin.Node.Chain.chainCommitHeaders' would store.
+data HeadersCheck = HeadersCheck
+  { outcome :: !HeadersOutcome,
+    -- | the nodes of the headers that are valid and new, the oldest first:
+    -- those before the one that failed, when one did
+    fresh :: ![BlockNode]
+  }
+  deriving stock (Eq, Show)
 
 nodeKey :: BlockNode -> BlockHeaderKey
 nodeKey bn = BlockHeaderKey (headerHash bn.header)

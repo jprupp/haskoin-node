@@ -45,33 +45,113 @@ With a `Listener` in `listen`, other nodes can connect to the node.
   network group with the most peers goes. If nobody is left, the newcomer is
   turned away. `Haskoin.Node.Eviction` is this choice as a pure function.
 
-Real nodes do connect: the test suite has Bitcoin Core and Bitcoin Cash Node,
-in a container, open a connection to the node and complete the handshake.
+### It serves the peers that connect
+
+A peer that connects is not handled by code written for this package. It is
+handled by the protocol machine of haskoin-core for the reference node of the
+network: a translation of that node's source into a pure function, which
+says, for each message, tick of the clock and piece of news, what the node
+sends and what it does to the peer. haskoin-node used these machines only to
+guess what the node at the other end would do. Now it runs one as itself, on
+every connection that a peer opens (`Haskoin.Node.Driver`). So the node
+sends what Bitcoin Core or Bitcoin Cash Node would send, when it would:
+
+- **The handshake**: `version`, then on Bitcoin `wtxidrelay` and
+  `sendaddrv2`, `verack`, `sendcmpct`, the first `ping`, `feefilter`,
+  `sendheaders` once the peer has shown a chain with enough work.
+- **Headers**: `getheaders` and `getblocks` are answered from the chain of
+  the application, up to its tip.
+- **Blocks**: `getdata` is answered with the bytes of the block as the
+  application stores them, untouched, when the peer asks for the block with
+  its witness data; parsed and stripped when it asks for the old form; as a
+  compact block when it asks for one near the tip. `getblocktxn` is answered
+  from the block.
+- **New blocks**: when the application says its tip moved (`nodeNewTip`),
+  each peer is told as it asked to be: with a compact block (BIP 152,
+  high-bandwidth mode), with headers, or with an inventory.
+- **Transactions**: those of the mempool are served by id or witness id;
+  those that the mempool took (`nodeTxAccepted`) are announced in batches on
+  the timer of the reference node, above the fee filter of the peer; a
+  `mempool` request is answered where the node allows it.
+- **What a peer sends**: its headers are checked and kept when the reference
+  node would keep them; its blocks and transactions go to the application,
+  whose verdict decides whether the peer is punished.
+- **Misbehaviour**: Bitcoin Core discourages and drops a peer at its first
+  offence; Bitcoin Cash Node adds to a score and drops at 100. A host that
+  was discouraged is turned away while it would take the last slot, and
+  evicted first.
+
+The node says only what is true of itself: the service bits of its version
+are those that the application says it serves.
+
+### What the real nodes did
+
+The test suite runs Bitcoin Core 32.1 and Bitcoin Cash Node 29.2.0 in a
+container and has each of them connect to the node, with the application in
+memory behind it:
+
+- each completed the handshake and kept the connection;
+- each, started with an empty chain and no other peer, downloaded a chain of
+  130 blocks from the node, headers first, then every block;
+- each followed the blocks found afterwards, one and then three at once;
+  Bitcoin Core took the single block as a compact block;
+- each took a transaction that the node announced into its mempool;
+- neither banned the node, and neither wrote in its log that the node
+  misbehaved.
 
 ## What the node does not do yet
 
-- **It serves nothing.** A peer that connects gets the handshake and answers
-  to its pings. Its requests for headers, blocks, transactions and addresses
-  are not answered, and nothing is announced to it. The service bits of the
-  version are those of the configuration (`address`), and should say that the
-  node serves nothing until it does.
-- **It does not run the rules of the reference node on its own side.** The
-  handshake, the pings and the header sync of the node are its own. The
-  protocol machines of haskoin-core, which translate what the reference nodes
-  send and when, are used only to predict what the peer will do with a
-  message.
-- **No ban list for inbound peers.** An address that misbehaved is not
-  remembered when it connects again, and the eviction has no discouraged
-  peers to prefer.
-- **The eviction does not know who relayed what.** The times of the last
-  block and transaction of each peer are not kept, so those protections treat
-  all peers alike.
+- **The connections it opens are not run by the machine.** Only the
+  connections that peers open are. On the others the node does as before:
+  its own handshake and pings, headers from one peer at a time, and blocks
+  when the application asks. It announces nothing to the peers it connected
+  to, and does not serve them.
+- **Low-work header chains are not defended against as Bitcoin Core does.**
+  The machine asks for the headers again when a chain shows too little work,
+  but the two passes of Bitcoin Core (`headerssync.cpp`) are not ported, and
+  the node does not use them on the connections it opens.
+- **No block download of its own.** The node fetches a block when the
+  application asks a peer for it, or when a peer that connected announces
+  one at the tip. There is no scheduler that downloads the chain from many
+  peers.
+- **No addresses are given.** A `getaddr` gets an empty answer: the address
+  book does not say yet which addresses are fit to pass on. The place where
+  it will is one function (`addresses` of the `Backend`).
+- **Bans are kept in memory**, and forgotten when the node stops.
 - **No encrypted transport (BIP 324).** The node knows a connection as two
   streams of bytes; a transport is something that turns one such pair into
   another, in front of a `Listener` or of `connect`.
+- **No Bloom filters and no compact block filters**: the node does not offer
+  them.
+- **No refinement types yet.** Nothing of the node is checked by Liquid
+  Haskell.
 
 ## How an application plugs in
 
-Today an application sets `listen` and `maxInbound` in its `NodeConfig`, and
-sees inbound peers as it sees the others: a `PeerConnected` event, and an
-`OnlinePeer` with `inbound` set. There is nothing for it to serve yet.
+The node asks, the application answers. Everything it asks is in one record,
+`Application` (`Haskoin.Node.Application`):
+
+| The node asks | Field |
+| --- | --- |
+| Which services do you really serve? | `serves` |
+| What is your tip? Are you still catching up? | `tip`, `initialBlockDownload` |
+| Do you have this block? Give me its bytes. | `blockStatus`, `blockBytes` |
+| A peer sent this block, or this transaction: is it good? Keep it. | `acceptBlock`, `acceptTx` |
+| Give me this transaction. What is in the mempool, and at what fee? | `transaction`, `knownTx`, `mempool`, `feeRate`, `minFeeRate` |
+| Give me this block as a compact block. Rebuild this one. | `compactBlock`, `reconstruct`, `complete` |
+
+The answers about blocks and transactions that a peer sent are the verdicts
+of the protocol machines: what the reference node says of a block (accepted,
+duplicate, invalid and whose fault, parent missing) and of a transaction.
+The machine turns the verdict into what happens to the peer.
+
+And the application tells the node three things, by calling it:
+
+- `nodeAddHeaders`: here are headers that did not come from a peer;
+- `nodeNewTip`: my chain has these new blocks;
+- `nodeTxAccepted`: my mempool took this transaction.
+
+The node keeps the headers and nothing else. It never looks behind the
+record: the application may keep its blocks in files, a database or memory.
+`Haskoin.Node.Application.Memory` keeps them in memory and validates
+nothing; it is what the tests use, and a model for a real one.

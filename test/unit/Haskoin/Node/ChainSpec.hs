@@ -66,7 +66,8 @@ newFakePeer ct label = do
               facts,
               closing,
               requestLock,
-              owed
+              owed,
+              driven = False
             },
         inbox
       }
@@ -78,6 +79,7 @@ connectPeer ct label = do
   return fp
 
 describeMessage :: PeerMessage -> String
+describeMessage (Tell _) = "news for the protocol machine"
 describeMessage KillPeer = "disconnection"
 describeMessage (SendMessage m) = show (commandToString (msgType m))
 describeMessage (NotSent m _) = "refused " <> show (commandToString (msgType m))

@@ -34,6 +34,12 @@
 -- subscriber, so a subscriber that falls behind holds every event it has not
 -- read in memory.
 --
+-- With listeners in its configuration the node also accepts connections,
+-- and serves the peers that connect as the reference node of the network
+-- would: their connections are run by the protocol machine of that node
+-- ("Haskoin.Node.Driver"), with what only the program has given by the
+-- @application@ of the configuration ("Haskoin.Node.Application").
+--
 -- = Purpose
 --
 -- Talking to the Bitcoin network well is a job of its own, independent of what
@@ -126,6 +132,10 @@ module Haskoin.Node
     withConnection,
     Listener,
     listenOn,
+    module Haskoin.Node.Application,
+    nodeAddHeaders,
+    nodeNewTip,
+    nodeTxAccepted,
 
     -- * Peers
     module Haskoin.Node.Peer,
@@ -165,6 +175,8 @@ import Database.RocksDB (ColumnFamily, DB)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Address (Listener, listenOn, withConnection)
+import Haskoin.Node.Application
+import Haskoin.Node.Driver (newShared)
 import Haskoin.Node.Block
 import Haskoin.Node.Chain
 import Haskoin.Node.Logger
@@ -234,7 +246,11 @@ data NodeConfig = NodeConfig
     -- | the most peers that may be connected to this node at a time, next
     -- to the 'maxPeers' that it connects to; see "Haskoin.Node.Eviction"
     -- for what happens when they are all taken
-    maxInbound :: !Int
+    maxInbound :: !Int,
+    -- | what the node asks of the program that uses it, to serve its peers
+    -- as a full node does ("Haskoin.Node.Application"); 'noApplication' for
+    -- a node that serves nothing
+    application :: !ApplicationFor
   }
 
 -- | A running node, as given by 'withNode'. Use its fields to query and
@@ -342,7 +358,9 @@ peerEvents ch mgr input output = go R.newRouter
         -- this node may be a wallet with no headers to give: only one that
         -- says it serves the chain is told to the chain.
         serves <- maybe False servesChain <$> getOnlinePeer mgr p
-        when serves $ chainPeerConnected ch p
+        -- The protocol machine of a driven connection syncs the headers of
+        -- its peer itself, and stores them: the chain does not ask it.
+        when (serves && not p.driven) $ chainPeerConnected ch p
         atomically (forward (PeerConnected p))
         return router
       R.Retire p -> do
@@ -375,6 +393,15 @@ peerEvents ch mgr input output = go R.newRouter
           now = atomically done
           later f = f done
       case m of
+        -- The protocol machine of a driven connection has answered the
+        -- message already, and told the peer manager of the handshake:
+        -- only the order of the events is kept here.
+        _ | p.driven -> case m of
+          MVersion _ -> peerMgrSync mgr >> now
+          MVerAck -> peerMgrSync mgr >> now
+          MAddr (Addr ns)
+            | online -> peerMgrAddrs mgr p (map snd ns) >> later (peerMgrThen mgr)
+          _ -> now
         MVersion v ->
           peerMgrVersion mgr p v >> peerMgrSync mgr >> now
         MVerAck ->
@@ -416,8 +443,9 @@ withNode cfg action =
     withSubscription peerPub $ \peerSub ->
       withPublisher $ \chainPub ->
         withSubscription chainPub $ \chainSub ->
-          withChain (chainConfig chainPub) $ \chain ->
-            withPeerMgr (peerMgrConfig chain peerPub) $ \peerMgr ->
+          withChain (chainConfig chainPub) $ \chain -> do
+            shared <- newShared
+            withPeerMgr (peerMgrConfig chain shared peerPub) $ \peerMgr ->
               withAsync (chainEvents peerMgr chainSub cfg.pub) $ \a1 ->
                 withAsync (peerEvents chain peerMgr peerSub cfg.pub) $ \a2 -> do
                   link a1
@@ -433,7 +461,7 @@ withNode cfg action =
           timeout = cfg.timeout,
           logger = withSource "Chain" cfg.logger
         }
-    peerMgrConfig chain pub =
+    peerMgrConfig chain shared pub =
       PeerMgrConfig
         { maxPeers = cfg.maxPeers,
           peers = cfg.peers,
@@ -449,5 +477,48 @@ withNode cfg action =
           bestBlock = chainGetBest chain,
           permissions = cfg.permissions,
           listen = cfg.listen,
-          maxInbound = cfg.maxInbound
+          maxInbound = cfg.maxInbound,
+          backend =
+            Just
+              Backend
+                { net = cfg.net,
+                  best = chainGetBest chain,
+                  header = chainGetBlock chain,
+                  ancestor = chainGetAncestor chain,
+                  locator = chainLocator chain,
+                  checkHeaders = chainCheckHeaders chain,
+                  commitHeaders = chainCommitHeaders chain,
+                  application = cfg.application,
+                  -- the peer manager answers these two
+                  ownNonce = const (return False),
+                  addresses = return [],
+                  shared = shared
+                }
         }
+
+-- | Tell the peers that the chain of the application has new blocks: their
+-- headers, the oldest first, the last one being the new tip. Each peer is
+-- told as the reference node would tell it: with a compact block, headers
+-- or an inventory, by what it asked for, and not at all of a block that it
+-- has. The application calls this after 'tip' changed.
+nodeNewTip :: Node -> [BlockHeader] -> IO ()
+nodeNewTip node = peerMgrNotify node.peerMgr . NewTip
+
+-- | Tell the peers of a transaction that the mempool of the application
+-- took, for those that want it: it is announced with the next batch of
+-- each, as the reference node times them.
+nodeTxAccepted :: Node -> Tx -> IO ()
+nodeTxAccepted node = peerMgrNotify node.peerMgr . TxAccepted
+
+-- | Give the node headers that did not come from a peer: those of blocks
+-- that the application mined, was handed, or read from its own files. They
+-- are checked as the headers of a peer are, and stored if they are valid
+-- and follow a header that the node has. The node can only serve, and name
+-- as its tip, a block whose header it has.
+nodeAddHeaders :: Node -> [BlockHeader] -> IO HeadersOutcome
+nodeAddHeaders node hs = do
+  chk <- chainCheckHeaders node.chain hs
+  case chk.outcome of
+    HeadersConnect _ -> chainCommitHeaders node.chain chk
+    _ -> return ()
+  return chk.outcome

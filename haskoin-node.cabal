@@ -39,10 +39,14 @@ library
   exposed-modules:
       Haskoin.Node
       Haskoin.Node.Address
+      Haskoin.Node.Application
+      Haskoin.Node.Application.Memory
       Haskoin.Node.Block
       Haskoin.Node.Chain
       Haskoin.Node.Chain.Database
       Haskoin.Node.Chain.Sync
+      Haskoin.Node.Compact
+      Haskoin.Node.Driver
       Haskoin.Node.Eviction
       Haskoin.Node.Logger
       Haskoin.Node.Loop
@@ -95,6 +99,7 @@ test-suite spec
       Haskoin.Node.BlockSpec
       Haskoin.Node.Chain.SyncSpec
       Haskoin.Node.ChainSpec
+      Haskoin.Node.CompactSpec
       Haskoin.Node.EvictionSpec
       Haskoin.Node.ListenSpec
       Haskoin.Node.Peer.LockSpec

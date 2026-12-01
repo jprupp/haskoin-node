@@ -6,11 +6,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [2.9.0] - Unreleased
 
-The node starts to act as a full peer of the network: it accepts connections.
-`NodeConfig` and `PeerMgrConfig` have two more fields, so a program that
-builds either has to set them; `listen = []` and `maxInbound = 0` give the
-node of 2.8.0. [docs/full-peer.md](docs/full-peer.md) says what the node does
-on the network and what it does not.
+The node starts to act as a full peer of the network: it accepts connections
+and serves the peers that connect, as the reference node of the network
+would. `NodeConfig` has three more fields and `PeerMgrConfig` three, so a
+program that builds either has to set them; `listen = []`, `maxInbound = 0`
+and `application = noApplication net` give the node of 2.8.0.
+[docs/full-peer.md](docs/full-peer.md) says what the node does on the
+network and what it does not.
 
 ### Added
 - **Inbound connections.** `listen` of `NodeConfig` holds a `Listener` for
@@ -22,6 +24,38 @@ on the network and what it does not.
   for no service, its `OnlinePeer` has `inbound` set, it is not rotated after
   `maxPeerLife`, its address does not enter the address book, and the header
   sync uses it only if its version says it serves the chain.
+- **The protocol machine of the reference node runs the inbound
+  connections** (`Haskoin.Node.Driver`). The machines of haskoin-core, which
+  until now only predicted the node at the other end, are run as this node
+  on every connection that a peer opens: the handshake, the pings, the
+  answers to `getheaders`, `getblocks`, `getdata`, `getblocktxn`, `mempool`
+  and `feefilter`, the announcements of blocks (headers, compact blocks or
+  inventory, by what the peer asked for) and of transactions, and the
+  misbehaviour rules are those of Bitcoin Core 32.1 or Bitcoin Cash Node
+  29.2.0. The driver reads what a step may ask about, runs the machine, and
+  does what it says; a block or a transaction is given to the application
+  once, and only when the reference node would validate it.
+- **`Application`** (`Haskoin.Node.Application`): one record of functions
+  for everything the node asks of the program that uses it. `application`
+  of `NodeConfig` holds it; `noApplication` serves nothing. The node
+  advertises the service bits that the application serves and no more.
+  `Haskoin.Node.Application.Memory` is an application in memory, for tests.
+- `decodeBlock` (`Haskoin.Node.Block`): the bytes of a block that an
+  application stores, read as the reference node of the network reads them.
+  On Bitcoin Cash a transaction has the old format only: bytes that are a
+  transaction with a witness on Bitcoin are one with no inputs there, with
+  another id. Everything that a peer sends was already read that way, by
+  `getMessage`; the node now reads the stored bytes the same way.
+- `nodeAddHeaders`, `nodeNewTip`, `nodeTxAccepted`: what the program tells
+  the node of its own blocks, its tip and its mempool.
+- **Compact blocks** (`Haskoin.Node.Compact`): SipHash-2-4, short ids,
+  `compactBlock`, `rebuild` and `fill`, for an application to answer
+  `compactBlock`, `reconstruct` and `complete` with.
+- `chainCheckHeaders`, `chainCommitHeaders`, `chainLocator`: headers are
+  checked without being stored, and stored when the machine keeps them.
+- `lastBlock` and `lastTx` of `OnlinePeer`; `ByNode`, a `DisconnectReason`;
+  `Tell`, a `PeerMessage`; `drive` of `PeerConfig` and `driven` of `Peer`;
+  `peerMgrNotify`.
 - **Inbound slots and eviction** (`Haskoin.Node.Eviction`). `maxInbound` is
   the number of inbound peers; the `maxPeers` that the node connects to are
   counted apart. `connectionLimits` ports the split of `-maxconnections` of
@@ -42,6 +76,8 @@ on the network and what it does not.
 ### Changed
 - `maxPeers`, the network groups in use and the slots kept for configured
   peers count only the connections that the node opened.
+- The header database is read through a monad of its own, not a `ReaderT`:
+  haskoin-core 4 lifts `BlockHeaders` through every `ReaderT`.
 
 ## [2.8.0] - Unreleased
 

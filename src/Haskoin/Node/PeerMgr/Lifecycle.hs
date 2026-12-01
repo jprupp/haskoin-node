@@ -60,9 +60,11 @@ module Haskoin.Node.PeerMgr.Lifecycle
   )
 where
 
+import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime)
 import Data.Word (Word64)
 import Haskoin (Version)
+import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.PeerMgr.Handshake
 
 -- | Stage of a connection.
@@ -89,6 +91,10 @@ data DisconnectReason
     NoPong
   | -- | the peer has been connected for the maximum time; connections rotate
     TooOld
+  | -- | the protocol machine of this node closed the connection
+    -- ("Haskoin.Node.Driver"), for the reason of the reference node and the
+    -- words of its source
+    ByNode !P.DisconnectReason !Text
   | -- | the peer made room for a new inbound peer
     -- ("Haskoin.Node.Eviction")
     Evicted
@@ -133,6 +139,11 @@ data PeerInput
     GotPong !UTCTime !Word64
   | -- | the clock ticked; holds the time, and a nonce for a ping if one is due
     Tick !UTCTime !Word64
+  | -- | the protocol machine of this node closed the connection, at the
+    -- given time
+    Closed !UTCTime !P.DisconnectReason !Text
+  | -- | the protocol machine of this node measured a ping
+    Measured !NominalDiffTime
   | -- | the peer was chosen to make room for a new one, at the given time
     Evict !UTCTime
   deriving stock (Eq, Show)
@@ -182,6 +193,8 @@ stepPeer limits input st =
     (_, Heard t) -> (st {lastHeard = t}, [])
     (_, Refused t e) -> disconnect t (Rejected e)
     (_, Evict t) -> disconnect t Evicted
+    (_, Closed t r why) -> disconnect t (ByNode r why)
+    (_, Measured rtt) -> (st {pings = take 11 (rtt : st.pings)}, [])
     (Handshaking h, GotHandshake t e) -> handshake t h e
     (Online _ _, GotHandshake t (GotVersion _)) -> disconnect t (Rejected DuplicateVersion)
     (Online _ _, GotHandshake t GotVerAck) -> disconnect t (Rejected DuplicateVerAck)

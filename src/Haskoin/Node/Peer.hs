@@ -88,6 +88,11 @@ module Haskoin.Node.Peer
     WithConnection,
     Peer (..),
     PeerMessage (..),
+    Drive (..),
+    Notice (..),
+    Report (..),
+    Role (..),
+    Backend (..),
     peer,
     newPeer,
     sendMessage,
@@ -124,13 +129,15 @@ import Data.Function (on)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isJust)
-import Data.Serialize (decode, runGet, runPut)
+import Data.Serialize (decode, encode, runGet, runPut)
 import Data.String.Conversions (cs)
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word64)
 import Haskoin
+import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Block
+import Haskoin.Node.Driver
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer.Lock
@@ -179,7 +186,13 @@ data PeerConfig = PeerConfig
     -- "Haskoin.Node" passes 'Haskoin.Node.Chain.chainGetBest'.
     bestBlock :: !(IO BlockNode),
     -- | the model of the peer when the connection opens, from 'newRemote'
-    remote :: !Remote
+    remote :: !Remote,
+    -- | Run the connection with the protocol machine of the reference node
+    -- as this node ("Haskoin.Node.Driver"): the machine then sends the
+    -- handshake, the pings and every answer to the peer. With 'Nothing' the
+    -- process only carries messages, and the peer manager and the chain
+    -- decide what to send.
+    drive :: !(Maybe Drive)
   }
 
 -- | Events published about peers.
@@ -245,7 +258,11 @@ data Peer = Peer
     requestLock :: !(TMVar ()),
     -- | the nonce of the ping that ends the last request on the peer, until
     -- the reader reads its pong
-    owed :: !(TVar (Maybe Word64))
+    owed :: !(TVar (Maybe Word64)),
+    -- | whether the protocol machine of this node runs the connection: the
+    -- handshake, the pings and the headers of such a peer are not for the
+    -- peer manager and the chain to handle
+    driven :: !Bool
   }
 
 instance Eq Peer where
@@ -265,6 +282,9 @@ data PeerMessage
     -- peer said that the peer would punish the node for it; the peer process
     -- logs it, in the order of the messages that it sends
     NotSent !Message !Judgement
+  | -- | news of the rest of the node for the protocol machine of the
+    -- connection; dropped by a connection that has none
+    Tell !Notice
 
 -- | A 'Peer' handle for a configuration and the mailbox of its process,
 -- with a free lock, no pending messages, the model of the configuration, and
@@ -292,7 +312,8 @@ newPeer cfg mbox = do
         facts = gatherFacts cfg,
         closing = closing,
         requestLock = requestLock,
-        owed = owed
+        owed = owed,
+        driven = isJust cfg.drive
       }
 
 -- | What the node knows that a judgement of a message needs: the time, its
@@ -377,7 +398,7 @@ peer ::
   Inbox PeerMessage ->
   IO ()
 peer cfg@PeerConfig {label, net, pub, logger} p inbox =
-  race_ (cfg.connect peer_session) closed
+  race_ (cfg.connect (maybe peer_session (drivenSession cfg p inbox) cfg.drive)) closed
     `finally` atomically (writeTVar p.closing True)
   where
     closed = atomically (readTVar p.closing >>= check)
@@ -433,6 +454,176 @@ dispatchMessage PeerConfig {label, logger} _ (NotSent m j) = do
 dispatchMessage PeerConfig {label, logger} _ KillPeer = do
   liftIO $ logDebug logger (label <> " disconnecting")
   return False
+dispatchMessage _ _ (Tell _) = return True
+
+-- | How a connection is run by the protocol machine of this node.
+data Drive = Drive
+  { -- | the rest of the node, for the machine
+    backend :: !Backend,
+    -- | the number of the connection among those of the backend
+    key :: !Int,
+    -- | who opened the connection
+    role :: !Role,
+    -- | the address network of the peer, and whether it is of this machine
+    peerNetwork :: !AddressNetwork,
+    peerIsLocal :: !Bool,
+    -- | what the machine tells the peer manager
+    report :: Peer -> Report -> IO ()
+  }
+
+-- | What the loop of a driven connection waits for.
+data Arrival
+  = -- | something read from the peer
+    FromPeer !Framed
+  | -- | something sent to the peer process
+    FromNode !PeerMessage
+  | -- | the clock
+    Clock
+
+-- | What the reader makes of the bytes of the peer.
+data Framed
+  = -- | a message
+    Good !Message
+  | -- | bytes that are no message, for the machine to judge, and the
+    -- exception that ends the connection after it has, when the stream
+    -- cannot be read any further
+    Bad !P.FrameError !(Maybe PeerException)
+
+-- | A connection run by the protocol machine of this node.
+--
+-- One thread reads and frames the bytes of the peer. The other owns the
+-- machine: it takes what the reader framed, the messages sent to the peer
+-- process and a tick every 100 ms, the pace of the sending loop of the
+-- reference nodes, gives each to the machine ('advance'), writes what the
+-- machine sends, and tells the peer manager what it reports. A message of
+-- the peer is published as a 'PeerMessage' after the machine has answered
+-- it, under the same allowance as on any connection.
+drivenSession :: PeerConfig -> Peer -> Inbox PeerMessage -> Drive -> Conduits -> IO ()
+drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
+  frames <- newTBQueueIO 4
+  t <- getPOSIXTime
+  seed <- randomIO
+  let session = openSession d.backend d.role d.peerNetwork d.peerIsLocal (floor (t * 1000000)) seed
+      reader =
+        runConduit $
+          ad.inboundConduit .| frameConduit cfg .| mapM_C (atomically . writeTBQueue frames)
+      arrive clock =
+        (FromNode <$> receiveSTM inbox)
+          `orElse` (FromPeer <$> readTBQueue frames)
+          `orElse` (Clock <$ (readTVar clock >>= check))
+      loop s clock = do
+        arrival <- liftIO (atomically (arrive clock))
+        case arrival of
+          Clock -> do
+            clock' <- liftIO (registerDelay tickMicros)
+            feed s [InTick] >>= mapM_ (`loop` clock')
+          FromNode KillPeer -> liftIO $ logDebug logger (label <> " disconnecting")
+          FromNode (SendMessage m) -> do
+            liftIO $ logDebug logger (label <> " sending cmd " <> cs (show (msgType m)))
+            yield (runPut (putMessage net m))
+            loop s clock
+          FromNode (NotSent m j) -> do
+            liftIO . logWarn logger $
+              label <> " not sending cmd " <> cs (show (msgType m)) <> ": " <> judgementText j
+            loop s clock
+          FromNode (Tell n) -> feed s [InNotice n] >>= mapM_ (`loop` clock)
+          FromPeer (Good m) -> do
+            s' <- feed s [InMessage m]
+            liftIO (announce m)
+            mapM_ (`loop` clock) s'
+          FromPeer (Bad e fatal) -> do
+            s' <- feed s [InFrame e]
+            liftIO (mapM_ fail' fatal)
+            mapM_ (`loop` clock) s'
+      -- Give inputs to the machine, the ones that a step adds first; the
+      -- session that goes on, or nothing when the machine closed it.
+      feed s [] = return (Just s)
+      feed s (i : is) = do
+        (s', step) <- liftIO (advance d.backend d.key s i)
+        forM_ step.out $ \case
+          OutMessage m -> do
+            liftIO $ do
+              logDebug logger (label <> " sending cmd " <> cs (show (msgType m)))
+              -- The model of the node at the other end hears what the
+              -- machine sends, as it hears what 'sendMessage' sends: it
+              -- judges the later messages by the handshake it saw.
+              f <- p.facts m
+              atomically (modifyTVar' p.remote (snd . judge f m))
+            yield (runPut (putMessage net m))
+          OutPayload cmd bytes -> do
+            liftIO $ logDebug logger (label <> " sending cmd " <> cs (show cmd) <> " as stored")
+            yield (framePayload net cmd bytes)
+        liftIO (mapM_ (d.report p) step.reports)
+        if step.done then return Nothing else feed s' (step.more <> is)
+      announce m = do
+        atomically $ do
+          n <- readTVar p.pending
+          check (n < maxPendingMessages)
+          writeTVar p.pending (n + 1)
+          case m of
+            MVersion v -> modifyTVar' p.remote (learnVersion v)
+            MPong (Pong k) -> modifyTVar' p.owed (\o -> if o == Just k then Nothing else o)
+            _ -> return ()
+        publish (PeerMessage p m) pub
+      fail' e = do
+        logWarn logger (label <> ": " <> cs (show e))
+        throwIO e
+  clock0 <- registerDelay tickMicros
+  withAsync reader $ \as -> do
+    link as
+    runConduit (loop session clock0 .| ad.outboundConduit)
+      `finally` closeSession d.backend d.key
+  where
+    tickMicros = 100000
+
+-- | The bytes of a message from its command and the bytes of its payload.
+framePayload :: Network -> MessageCommand -> ByteString -> ByteString
+framePayload net cmd payload =
+  encode (MessageHeader net.magic cmd (fromIntegral (B.length payload)) (checkSum32 payload)) <> payload
+
+-- | Frame the bytes of a peer for a protocol machine. Where 'inPeerConduit'
+-- ends the connection on anything that is no message, this one hands the
+-- machine what it can judge: a payload with a wrong checksum or one that
+-- does not parse, after which the stream goes on, and a wrong magic or a
+-- payload over the limit, after which it cannot: those carry the exception
+-- that ends the connection once the machine has seen them. A block whose
+-- transactions are not those of its header still ends the connection here.
+frameConduit :: PeerConfig -> ConduitT ByteString Framed IO ()
+frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
+  hdr <- B.concat <$> takePieces 24
+  MessageHeader mgc cmd len chk <- case decode hdr of
+    Left _ -> bad InvalidMessageHeader
+    Right h -> return h
+  let name = commandToString cmd
+  if
+    | mgc /= net.magic -> yield (Bad (P.WrongMagic mgc) (Just (WrongNetwork mgc)))
+    | len > maxPayloadSize net cmd -> yield (Bad (P.Oversized name len) (Just (MessageTooLarge cmd len)))
+    | otherwise -> do
+        payload <- B.concat <$> takePieces (fromIntegral len)
+        if checkSum32 payload /= chk
+          then yield (Bad (P.BadChecksum name) Nothing)
+          else case runGet (getMessage net) (hdr <> payload) of
+            Left _ -> yield (Bad (P.BadPayload name payload) Nothing)
+            Right m -> do
+              case m of
+                MBlock b -> do
+                  parent <- liftIO (lookupBlock b.header.prev)
+                  forM_ (blockMutation (witnessCheck net parent) b) $
+                    bad . MutatedBlock (headerHash b.header)
+                _ -> return ()
+              yield (Good m)
+  where
+    takePieces n = do
+      pieces <- takeCE n .| sinkList
+      when (sum (map B.length pieces) /= n) $ bad ConnectionClosed
+      return pieces
+    bad :: PeerException -> ConduitT i o IO a
+    bad e = liftIO $ do
+      let level = case e of
+            ConnectionClosed -> logDebug
+            _ -> logWarn
+      level logger (label <> ": " <> cs (show e))
+      throwIO e
 
 -- | Internal conduit to parse messages coming from peer. The header is checked
 -- before the payload is read, so that a peer cannot make the node buffer a

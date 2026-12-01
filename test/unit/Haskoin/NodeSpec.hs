@@ -456,7 +456,8 @@ withTestNodeOpts opts net str f =
           logger = Logger {level = LevelError, source = "", push = \_ -> return ()},
           permissions = mempty,
           listen = [],
-          maxInbound = 0
+          maxInbound = 0,
+          application = noApplication net
         }
     anywhere = inetHostAddress 0 0
     cfg = def {R.createIfMissing = True, R.errorIfExists = True}
