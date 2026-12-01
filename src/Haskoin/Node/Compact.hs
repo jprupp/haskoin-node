@@ -52,6 +52,7 @@ import Data.Serialize.Put (putWord64le)
 import Data.Word (Word32, Word64)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
+import Haskoin.Node.Compact.Slots (allPresent, fillGaps, gapPositions, placeSlots)
 
 -- | SipHash-2-4 of some bytes, with the two halves of the key
 -- (@CSipHasher@ of the reference nodes). The additions wrap at 64 bits, as
@@ -147,18 +148,11 @@ compactBlock kind nonce blk =
 
 -- | The places of a compact block: a transaction that it carries, or a
 -- short id. 'Nothing' when a transaction is placed past the end.
+-- 'placeSlots' lays them out, with as many places as the block announces.
 places :: CompactBlock -> Maybe [Either Word64 Tx]
-places cb = go 0 cb.shortIds (Map.fromList [(p.index, p.tx) | p <- cb.prefilled])
+places cb = placeSlots total cb.shortIds (Map.fromList [(p.index, p.tx) | p <- cb.prefilled])
   where
     total = fromIntegral (length cb.shortIds + length cb.prefilled) :: Word32
-    go :: Word32 -> [Word64] -> Map.Map Word32 Tx -> Maybe [Either Word64 Tx]
-    go i ids given
-      | i >= total = if Map.null given && null ids then Just [] else Nothing
-      | otherwise = case Map.lookup i given of
-          Just tx -> (Right tx :) <$> go (i + 1) ids (Map.delete i given)
-          Nothing -> case ids of
-            sid : rest -> (Left sid :) <$> go (i + 1) rest given
-            [] -> Nothing
 
 -- | The block of a list of transactions, if they are those of the header.
 finish :: CompactBlock -> [Tx] -> P.CompactVerdict
@@ -180,10 +174,9 @@ rebuild kind pool cb = case places cb of
     | Map.size wanted /= length cb.shortIds -> P.CompactFailed
     | otherwise ->
         let found = map (either (\sid -> Map.lookup sid candidates >>= id) Just) slots
-            missing = [i | (i, Nothing) <- zip [0 ..] found]
-         in if null missing
-              then finish cb [tx | Just tx <- found]
-              else P.CompactMissing missing
+         in case allPresent found of
+              Just txs -> finish cb txs
+              Nothing -> P.CompactMissing (gapPositions 0 found)
   where
     key = shortIdKey cb.header cb.nonce
     wanted = Map.fromList [(sid, ()) | sid <- cb.shortIds]
@@ -201,7 +194,7 @@ fill kind pool cb sent = case places cb of
   Nothing -> P.CompactInvalid
   Just slots ->
     let found = map (either (\sid -> Map.lookup sid candidates >>= id) Just) slots
-     in case merge found sent of
+     in case fillGaps found sent of
           Just txs -> finish cb txs
           Nothing -> P.CompactInvalid
   where
@@ -211,9 +204,3 @@ fill kind pool cb sent = case places cb of
       Map.fromListWith
         (\_ _ -> Nothing)
         [(sid, Just tx) | tx <- pool, let sid = shortId kind key tx, Map.member sid wanted]
-    -- each gap takes the next transaction sent; none may be left over
-    merge [] [] = Just []
-    merge [] (_ : _) = Nothing
-    merge (Just tx : rest) more = (tx :) <$> merge rest more
-    merge (Nothing : rest) (tx : more) = (tx :) <$> merge rest more
-    merge (Nothing : _) [] = Nothing
