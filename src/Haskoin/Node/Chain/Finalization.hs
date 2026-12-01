@@ -44,9 +44,13 @@ module Haskoin.Node.Chain.Finalization
     received,
     prune,
     runsAt,
+    findBlockToFinalize,
+    Finalizing (..),
+    finalizeBlock,
   )
 where
 
+import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime)
 import Haskoin (BlockHeight, BlockNode (..), ChainFamily (..), Network (..))
 
@@ -90,3 +94,46 @@ prune p now (Received rs) = Received [r | r@(t, _, _) <- rs, p.finalizationDelay
 -- descends from it, which the caller checks in the store.
 runsAt :: BlockHeight -> Received -> [(UTCTime, BlockNode)]
 runsAt h (Received rs) = reverse [(t, to) | (t, from, to) <- rs, from <= h, h <= to.height]
+
+-- | @FindBlockToFinalize@, with the clock given: the block to finalize, if
+-- any. The arguments: the time now, the time the chain started, the final
+-- block, and the candidates, from the ancestor 'maxReorgDepth' below the
+-- tip of the application down, each with the time its header was received
+-- ('Nothing' for a header loaded from disk or received before the delay).
+-- Nothing is final in the first 'finalizationDelay' after the start; then
+-- the first candidate whose header is old enough is the one, unless the
+-- walk reaches the final block first. The caller may stop the list at the
+-- final block or at the first candidate without a time: nothing after
+-- either is looked at.
+findBlockToFinalize ::
+  FinalizationParams -> UTCTime -> UTCTime -> Maybe BlockNode -> [(BlockNode, Maybe UTCTime)] -> Maybe BlockNode
+findBlockToFinalize p now started final candidates
+  | now < p.finalizationDelay `addUTCTime` started = Nothing
+  | otherwise = go candidates
+  where
+    go [] = Nothing
+    go ((c, t) : rest)
+      | Just c == final = Nothing
+      | maybe True (\r -> now >= p.finalizationDelay `addUTCTime` r) t = Just c
+      | otherwise = go rest
+
+-- | What 'finalizeBlock' decides.
+data Finalizing
+  = -- | the block becomes the final block
+    Finalize !BlockNode
+  | -- | the block is final already: it is the final block or below it
+    AlreadyFinal
+  | -- | the block may not be final, for this reason of Bitcoin Cash Node
+    Refused !Text
+  deriving stock (Eq, Show)
+
+-- | @FinalizeBlockInternal@, given what the store says of the block: whether
+-- it is marked invalid (@finalize-invalid-block@), whether it is on the
+-- chain of the final block, below or above it (@AreOnTheSameFork@,
+-- otherwise @bad-fork-prior-finalized@), and whether it is final already.
+finalizeBlock :: BlockNode -> Bool -> Bool -> Bool -> Finalizing
+finalizeBlock c invalid sameFork already
+  | invalid = Refused "finalize-invalid-block"
+  | not sameFork = Refused "bad-fork-prior-finalized"
+  | already = AlreadyFinal
+  | otherwise = Finalize c

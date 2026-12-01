@@ -22,7 +22,7 @@ import Data.ByteString.Base64 (decodeBase64Lenient)
 import Data.Default (def)
 import Data.Either (fromRight)
 import Data.List (find)
-import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
 import Data.Serialize (decode, get, put, runGet, runPut)
 import Data.Time.Clock (NominalDiffTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -31,7 +31,7 @@ import Database.RocksDB qualified as R
 import Haskoin
 import Haskoin.Node
 import Haskoin.Node.Address (peerHostAddress)
-import Haskoin.Node.Test (eventually, expectNothingWithin)
+import Haskoin.Node.Test (coinbaseTx, eventually, expectNothingWithin, receiveWithin)
 import NQE
 import Network.Socket (PortNumber, SockAddr (..), tupleToHostAddress, tupleToHostAddress6)
 import System.IO.Temp (withSystemTempDirectory)
@@ -270,6 +270,28 @@ spec = do
             PeerEvent (PeerMessage _ (MOther "zz" _)) -> Just ()
             _ -> Nothing
           early `shouldBe` Nothing
+    -- Bitcoin Core: @Misbehaving(peer, "mutated block")@, discourage and
+    -- disconnect, the block not marked; Bitcoin Cash Node: 100 for
+    -- @bad-txnmrklroot@ with corruption possible, so the block is not marked
+    -- invalid either. The node drops the peer, its address waits as one that
+    -- misbehaved, and the header stays valid.
+    it "drops a peer whose block does not match its header, and keeps the header valid" $ do
+      let b1 = allBlocks !! 0
+          forged = Block {header = b1.header, txs = [coinbaseTx 99 7]}
+          react = \case
+            MGetData _ -> [Right (MBlock forged)]
+            m -> map Right (mockPeerReact allBlocks m)
+      withTestNodeOpts (defOpts allBlocks) {react = react} net "mutated-block" $
+        \TestNode {..} -> do
+          p <- receiveWithin 30 "connection" nodeEvents $ \case
+            PeerEvent (PeerConnected p) -> Just p
+            _ -> Nothing
+          eventually 30 "the header of the block" $ isJust <$> chainGetBlock testChain (headerHash b1.header)
+          getBlocks net 5 p [headerHash b1.header] `shouldReturn` Nothing
+          receiveWithin 30 "disconnection" nodeEvents (\case PeerEvent (PeerDisconnected q) | q == p -> Just (); _ -> Nothing)
+          chainIsInvalid testChain (headerHash b1.header) `shouldReturn` False
+          isJust <$> chainGetBlock testChain (headerHash b1.header) `shouldReturn` True
+
     it "publishes the messages of a peer that is online" $ do
       let react = reactWhenOnline [Right (MOther "zz" "late")]
       withTestNodeOpts (defOpts allBlocks) {react = react} net "late-message" $
