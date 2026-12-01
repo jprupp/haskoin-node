@@ -110,6 +110,7 @@ module Haskoin.Node.PeerMgr
     Stage (..),
     DisconnectReason (..),
     PeerMgr,
+    peerMgrEvents,
     withPeerMgr,
     peerMgrBest,
     peerMgrVersion,
@@ -951,6 +952,14 @@ withConnectLoop mgr act =
 -- come first. Peers in the handshake or being disconnected are left out.
 getPeers :: PeerMgr -> IO [OnlinePeer]
 getPeers mgr = filter (isOnline . (.state)) <$> readTVarIO mgr.peers
+
+-- | The publisher of the events of every peer, before the router of
+-- "Haskoin.Node" orders them: a subscriber gets each message from the
+-- thread that read it, in the order of each peer, but may see messages of a
+-- peer before its 'PeerConnected'. The block downloader reads blocks here,
+-- so that they reach the application without passing through one thread.
+peerMgrEvents :: PeerMgr -> Publisher PeerEvent
+peerMgrEvents mgr = mgr.config.pub
 
 -- | Information about a connection, or 'Nothing' if the peer manager does not
 -- know it. The peer may still be in the handshake, or being disconnected;

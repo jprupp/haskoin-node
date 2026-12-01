@@ -116,6 +116,7 @@ module Haskoin.Node.Download.Machine
     committedBytes,
     duplicateFlights,
     describePeer,
+    holds,
   )
 where
 
@@ -369,6 +370,11 @@ data Input p b
     Rebuilt !p !BlockHash !Int !(Compact b)
   | -- | what came of filling it with a @blocktxn@, at its height
     Filled !p !BlockHash !Int !(Compact b)
+  | -- | the block at this height of the chain was marked invalid (by the
+    -- header chain, @ChainInvalidated@): the requests for it and its
+    -- descendants are forgotten and the chain ends below it, until a new
+    -- best chain comes
+    Invalidated !Int !BlockHash
 
 -- | What the machine says to do, in order.
 data Output p b
@@ -390,6 +396,9 @@ data Output p b
   | -- | the block at this height is invalid: the chain from it is to be
     -- marked so (header sync)
     Invalid !Int !BlockHash
+  | -- | a block that arrived is not taken (a duplicate, off the chain, too
+    -- far ahead): whoever keeps its bytes may let go of them
+    Discard !BlockHash
   | -- | tell the peer to announce new blocks as compact blocks, or to stop
     -- (@sendcmpct@ with announce set or not)
     HighBandwidth !p !Bool
@@ -584,6 +593,7 @@ step t i d0 =
         CompactArrived p h ht -> compactArrived p h ht d
         Rebuilt p h ht c -> rebuilt p h ht c d
         Filled p h ht c -> filled p h ht c d
+        Invalidated ht h -> invalidated ht h d
 
 -- * The chain
 
@@ -1018,13 +1028,15 @@ received p h mh size b d0 =
       onChain = case mh' of
         Just ht | hashAt ht d == Just h -> Just ht
         _ -> Nothing
+      -- the block is not taken: the driver may let go of it
+      discard = let (d', o) = schedule [p] d in (d', Discard h : o)
    in case onChain of
-        Nothing -> schedule [p] d
+        Nothing -> discard
         Just ht
-          | hasAt ht d0 -> schedule [p] d
+          | hasAt ht d0 -> discard
           -- @AcceptBlock@: a block that nobody asked for is taken only
           -- when it is not too far above the tip
-          | not asked && ht > d.tip + d.prm.keepBlocks -> schedule [p] d
+          | not asked && ht > d.tip + d.prm.keepBlocks -> discard
           | otherwise -> accept (Just p) ht h size b d
 
 -- | Take a block of the chain at a height: hand it over at once in bulk
@@ -1297,3 +1309,20 @@ describePeer p d = case Map.lookup p d.peers of
         "estimate",
         show (estimate d)
       ]
+
+-- | A block of the chain was marked invalid: forget the requests for it
+-- and for every block above it, which descend from it, and end the chain
+-- below it. The requests cannot be taken back from the peers; what they
+-- still send is off the chain and discarded.
+invalidated :: (Ord p) => Int -> BlockHash -> Download p b -> (Download p b, [Output p b])
+invalidated ht h d
+  | hashAt ht d /= Just h = (d, [])
+  | otherwise =
+      let doomed = [f.hash | ps <- Map.elems d.peers, f <- toList ps.flights, f.height >= ht]
+          d' = foldl' (flip removeAll) d doomed
+       in scheduleAll (newChain (ht - 1) [] d')
+
+-- | Whether the machine still counts on the bytes of a block: handed over
+-- and not stored, or waiting for its parents.
+holds :: BlockHash -> Download p b -> Bool
+holds h d = Map.member h d.storing || any (\(x, _, _, _) -> x == h) (IntMap.elems d.waiting)

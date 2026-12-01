@@ -27,7 +27,7 @@ import Haskoin
 import Haskoin.Node.Download.Machine
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
-import Test.QuickCheck
+import Test.QuickCheck hiding (Discard)
 
 spec :: Spec
 spec = describe "Haskoin.Node.Download.Machine" $ do
@@ -153,8 +153,8 @@ chooseSpec = do
     [() | Validate {} <- near] `shouldBe` [] -- waits for its parents
     pendingBytes (fst (step 0 (Received 1 (hashOf 288) (Just 288) 100 288) d1)) `shouldBe` 100
     pendingBytes (fst (step 0 (Received 1 (hashOf 289) (Just 289) 100 289) d1)) `shouldBe` 0
-    far `shouldBe` []
-    off `shouldBe` []
+    far `shouldBe` [Discard (hashOf 289)]
+    off `shouldBe` [Discard (hashOf 9999)]
   it "ignores notfound in tip mode, and takes the block off the peer in bulk mode" $ do
     let base = withChain regtest 20
         start m = feed 0 [SetMode m, Connected 1 outboundPeer, Availability 1 (Avail 20 20 True)] base
@@ -182,6 +182,18 @@ chooseSpec = do
         (d1, _) = feed 0 [Connected 1 outboundPeer, Availability 1 (Avail 5 5 True)] d
         (_, o1) = step 1 (Received 1 (hashOf 4) (Just 4) 10 4) d1
     [ht | Store ht _ _ <- o1] `shouldBe` [4]
+  it "forgets the requests for a block marked invalid and for its descendants" $ do
+    let d = withChain regtest 40
+        (d1, _) = feed 0 (concat [[Connected p outboundPeer, Availability p (Avail 40 40 True)] | p <- [1, 2]]) d
+        (d2, os) = step 1 (Invalidated 10 (hashOf 10)) d1
+        left = peerFlights 1 d2 <> peerFlights 2 d2
+    os `shouldBe` []
+    left `shouldSatisfy` all (`elem` map hashOf [1 .. 9])
+    length left `shouldBe` 9
+    -- a block of the chain that was cut arrives: it is discarded
+    snd (step 2 (Received 1 (hashOf 12) Nothing 100 12) d2) `shouldSatisfy` elem (Discard (hashOf 12))
+    -- an invalidation of a block that is not on the chain changes nothing
+    map (`inFlight` fst (step 1 (Invalidated 10 (hashOf 99)) d1)) [1, 2] `shouldBe` [16, 16]
   it "drops the chain from a block that the application found invalid" $ do
     let d = fst (step 0 (SetMode Tip) (withChain regtest 5))
         (d1, _) = feed 0 [Connected 1 outboundPeer, Availability 1 (Avail 5 5 True)] d

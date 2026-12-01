@@ -57,17 +57,27 @@
 --
 -- = Threads
 --
--- One thread steps the machine; it alone owns its state. Two workers call
--- the application, one to store and one to validate, so that a slow
--- application does not hold up the peers; their answers come back to the
--- machine as inputs, through the same queue as everything else. The memory
--- budget of the machine bounds what waits for the workers.
+-- A block goes from the peer to the application without passing through
+-- one thread. The threads that read the peers parse it and check it against
+-- its header, each its own peer; a pool of receivers takes it from them
+-- straight from the publisher of the peers ('peerMgrEvents'), not through
+-- the router of the node, sizes it, and parks it; a pool of workers stores
+-- it, several blocks at once. Only the hash and the size of a block reach
+-- the one thread that steps the machine, which owns its state alone and
+-- decides what to ask, whom to drop and which parked block to hand over.
+-- Its decisions are cheap; the bytes, the hashing and the storing are where
+-- the time goes, and those run on as many cores as there are peers and
+-- workers. Tip mode validates in order, so one worker validates. Whatever
+-- is parked or queued for the workers is counted by the machine against
+-- its memory budget, which is what holds the peers back when the
+-- application is slow.
 module Haskoin.Node.Download
   ( DownloadConfig (..),
     Downloader,
     withDownloader,
     setMode,
     refreshTip,
+    invalidate,
     DownloadStats (..),
     downloadStats,
 
@@ -82,7 +92,8 @@ module Haskoin.Node.Download
   )
 where
 
-import Control.Concurrent.Async (link, withAsync)
+import Control.Concurrent (getNumCapabilities)
+import Control.Concurrent.Async (link, mapConcurrently_, withAsync)
 import Control.Concurrent.STM
 import Control.Monad (forM, forM_, forever, when)
 import Data.ByteString qualified as B
@@ -104,23 +115,27 @@ import Haskoin.Node.Chain
 import Haskoin.Node.Download.Machine
 import Haskoin.Node.Logger
 import Haskoin.Node.Peer
-import Haskoin.Node.PeerMgr (OnlinePeer (..), getOnlinePeer, myVersion)
-import NQE (Inbox, Publisher, receiveSTM, withSubscription)
+import Haskoin.Node.PeerMgr (OnlinePeer (..), getOnlinePeer, myVersion, peerMgrEvents)
+import NQE (Publisher, receiveSTM, withSubscription)
 
 -- | What the downloader needs.
 data DownloadConfig = DownloadConfig
   { node :: !Node,
     -- | the publisher of the node's events, the @pub@ of its
-    -- configuration
+    -- configuration: the downloader reads the events of the header chain
+    -- there
     events :: !(Publisher NodeEvent),
     net :: !Network,
     -- | the application of the node: its tip, the blocks it has, and in
     -- tip mode the validation of each block and the rebuilding of compact
     -- blocks
     application :: !ApplicationFor,
-    -- | bulk mode: keep this block, at this height. Called from one thread,
-    -- one block at a time, in the order of arrival.
+    -- | bulk mode: keep this block, at this height. Called from up to
+    -- @workers@ threads at once, in any order: it has to be safe for that.
     store :: !(BlockHeight -> Block -> IO ()),
+    -- | the threads that take blocks from the peers and store them; 0 for
+    -- one per capability of the runtime
+    workers :: !Int,
     -- | the parameters of the machine: 'params' of the network, or others
     downloadParams :: !Params,
     -- | the mode to start in
@@ -130,7 +145,7 @@ data DownloadConfig = DownloadConfig
 
 -- | What the downloader has done, for a program to show.
 data DownloadStats = DownloadStats
-  { -- | blocks handed over, to 'store' or to 'acceptBlock'
+  { -- | blocks handed over, to @store@ or to @acceptBlock@
     handed :: !Int,
     -- | their bytes
     bytes :: !Int,
@@ -149,12 +164,27 @@ data Downloader = Downloader
     stats :: !(TVar DownloadStats)
   }
 
+-- | What reaches the thread of the machine. A block itself does not: it
+-- waits in the parking ('Parked') and only its hash and size come here.
 data Command
   = CmdMode !Mode
   | CmdTip
   | CmdStored !BlockHash
   | CmdValidated !Int !Bool
-  | CmdRebuilt !Int !BlockHash !Int !(Compact Block)
+  | CmdRebuilt !Int !BlockHash !Int !(Compact ())
+  | CmdInvalid !BlockNode
+  | -- | a receiver parked a block from a peer: its hash and size
+    CmdArrived !Peer !BlockHash !Int
+  | -- | anything else a peer did, from a receiver
+    CmdPeer !PeerEvent
+  | -- | an event of the header chain
+    CmdChain !ChainEvent
+
+-- | The blocks that arrived and are not yet handed over or let go of,
+-- with when they arrived and their size. The receivers put them here,
+-- the workers that store and validate take them, and the thread of the
+-- machine only says which.
+type Parked = TVar (Map BlockHash (Int64, Int, Block))
 
 -- | Switch modes.
 setMode :: Downloader -> Mode -> IO ()
@@ -166,6 +196,13 @@ setMode d = atomically . writeTQueue d.commands . CmdMode
 refreshTip :: Downloader -> IO ()
 refreshTip d = atomically (writeTQueue d.commands CmdTip)
 
+-- | A block was marked invalid by the header chain (the @ChainInvalidated@
+-- event of header sync): the requests for it and its descendants are
+-- forgotten, and its chain is not fetched further. The program, or the
+-- node once its chain publishes the event, calls this.
+invalidate :: Downloader -> BlockNode -> IO ()
+invalidate d = atomically . writeTQueue d.commands . CmdInvalid
+
 -- | What the downloader has done so far.
 downloadStats :: Downloader -> IO DownloadStats
 downloadStats d = readTVarIO d.stats
@@ -173,7 +210,7 @@ downloadStats d = readTVarIO d.stats
 -- | The state of the thread: the machine, and what it needs to talk to the
 -- peers it names by number.
 data Loop = Loop
-  { machine :: !(Download Int Block),
+  { machine :: !(Download Int ()),
     peerIds :: ![(Peer, Int)],
     nextId :: !Int,
     -- | the best block each peer showed
@@ -183,7 +220,9 @@ data Loop = Loop
     -- | compact blocks being rebuilt, by peer and hash
     compacts :: !(Map (Int, BlockHash) CompactBlock),
     -- | what each peer is
-    infos :: !(Map Int PeerInfo)
+    infos :: !(Map Int PeerInfo),
+    -- | ticks since the parking was last swept
+    sweep :: !Int
   }
 
 -- | Run a downloader while an action runs.
@@ -191,47 +230,86 @@ withDownloader :: DownloadConfig -> (Downloader -> IO a) -> IO a
 withDownloader cfg action = case P.machine cfg.net of
   P.SomeMachine m -> do
     let app = case cfg.application of ApplicationFor f -> f m
+    n <- if cfg.workers > 0 then return cfg.workers else getNumCapabilities
     cmds <- newTQueueIO
     stats <- newTVarIO (DownloadStats 0 0 0 [] 0)
     storeQ <- newTQueueIO
     validateQ <- newTQueueIO
+    parked <- newTVarIO Map.empty
     let dl = Downloader cmds stats
-    withSubscription cfg.events $ \sub ->
-      withAsync (storeWorker storeQ cmds) $ \w1 ->
-        withAsync (validateWorker app validateQ cmds) $ \w2 ->
-          withAsync (runLoop cfg app sub cmds stats storeQ validateQ) $ \t -> do
-            link w1
-            link w2
-            link t
-            action dl
+        pool k f = mapConcurrently_ id (replicate k f)
+    withSubscription (peerMgrEvents cfg.node.peerMgr) $ \peerSub ->
+      withSubscription cfg.events $ \sub ->
+        withAsync (pool n (receiver peerSub parked cmds)) $ \w0 ->
+          withAsync (chainEvents sub cmds) $ \w1 ->
+            withAsync (pool n (storeWorker storeQ parked stats cmds)) $ \w2 ->
+              withAsync (validateWorker app validateQ parked stats cmds) $ \w3 ->
+                withAsync (runLoop cfg app cmds stats storeQ validateQ parked) $ \t -> do
+                  mapM_ link [w0, w1, w2, w3, t]
+                  action dl
   where
-    storeWorker q cmds = forever $ do
-      (ht, h, b) <- atomically (readTQueue q)
-      cfg.store (fromIntegral ht) b
+    -- A receiver takes the events of the peers as they come, from the
+    -- threads that read them, sizes each block and parks it: the bytes of a
+    -- block go from the peer to the application without the thread of the
+    -- machine touching them, and several blocks are sized at once.
+    receiver peerSub parked cmds = forever $ do
+      ev <- atomically (receiveSTM peerSub)
+      case ev of
+        PeerMessage p (MBlock b) | not p.driven -> do
+          let h = headerHash b.header
+              size = B.length (encode b)
+          now <- clock
+          size `seq` atomically $ do
+            modifyTVar' parked (Map.insert h (now, size, b))
+            writeTQueue cmds (CmdArrived p h size)
+        PeerMessage p _ | p.driven -> return ()
+        _ -> atomically (writeTQueue cmds (CmdPeer ev))
+    chainEvents sub cmds = forever $
+      atomically (receiveSTM sub) >>= \case
+        ChainEvent e -> atomically (writeTQueue cmds (CmdChain e))
+        _ -> return ()
+    storeWorker storeQ parked stats cmds = forever $ do
+      (ht, h) <- atomically (readTQueue storeQ)
+      taken <- unpark parked h
+      forM_ taken $ \(size, b) -> do
+        cfg.store (fromIntegral ht) b
+        counted stats size
       atomically (writeTQueue cmds (CmdStored h))
-    validateWorker :: Application n -> TQueue (Int, Block, Maybe Peer) -> TQueue Command -> IO ()
-    validateWorker app q cmds = forever $ do
-      (ht, b, src) <- atomically (readTQueue q)
-      verdict <- app.acceptBlock b
-      let (ok, blame) = case verdict of
-            P.BlockAccepted -> (True, False)
-            P.BlockDuplicate -> (True, False)
-            P.BlockInvalid who _ -> (False, who)
-            _ -> (False, False)
-      when blame $ forM_ src killPeer
-      atomically (writeTQueue cmds (CmdValidated ht ok))
+    validateWorker :: Application n -> TQueue (Int, BlockHash, Maybe Peer) -> Parked -> TVar DownloadStats -> TQueue Command -> IO ()
+    validateWorker app q parked stats cmds = forever $ do
+      (ht, h, src) <- atomically (readTQueue q)
+      unpark parked h >>= \case
+        Nothing -> atomically (writeTQueue cmds (CmdValidated ht False))
+        Just (size, b) -> do
+          verdict <- app.acceptBlock b
+          counted stats size
+          let (ok, blame) = case verdict of
+                P.BlockAccepted -> (True, False)
+                P.BlockDuplicate -> (True, False)
+                P.BlockInvalid who _ -> (False, who)
+                _ -> (False, False)
+          when blame $ forM_ src killPeer
+          atomically (writeTQueue cmds (CmdValidated ht ok))
+    unpark parked h = atomically $ do
+      m <- readTVar parked
+      writeTVar parked (Map.delete h m)
+      return ((\(_, size, b) -> (size, b)) <$> Map.lookup h m)
+    counted stats size = atomically $ modifyTVar' stats $ \s ->
+      s {handed = s.handed + 1, bytes = s.bytes + size}
+    clock :: IO Int64
+    clock = round . (* 1000000) <$> getPOSIXTime
 
 -- | The thread of the machine.
 runLoop ::
   DownloadConfig ->
   Application n ->
-  Inbox NodeEvent ->
   TQueue Command ->
   TVar DownloadStats ->
-  TQueue (Int, BlockHash, Block) ->
-  TQueue (Int, Block, Maybe Peer) ->
+  TQueue (Int, BlockHash) ->
+  TQueue (Int, BlockHash, Maybe Peer) ->
+  Parked ->
   IO ()
-runLoop cfg app sub cmds stats storeQ validateQ = start
+runLoop cfg app cmds stats storeQ validateQ parked = start
   where
     start = do
       best <- chainGetBest cfg.node.chain
@@ -257,20 +335,18 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
           <> ", "
           <> show (length have)
           <> " blocks already stored"
-      let loop0 = Loop d1 [] 0 Map.empty best Map.empty Map.empty
+      let loop0 = Loop d1 [] 0 Map.empty best Map.empty Map.empty 0
       tick <- registerDelay 100000 >>= newTVarIO
       go tick loop0
     go tick st = do
       ev <- atomically $
-        (Left <$> readTQueue cmds)
-          `orElse` (Right . Just <$> receiveSTM sub)
-          `orElse` (readTVar tick >>= readTVar >>= check >> return (Right Nothing))
+        (Just <$> readTQueue cmds)
+          `orElse` (readTVar tick >>= readTVar >>= check >> return Nothing)
       st' <- case ev of
-        Left c -> command c st
-        Right (Just e) -> nodeEvent e st
-        Right Nothing -> do
+        Just c -> command c st
+        Nothing -> do
           registerDelay 100000 >>= atomically . writeTVar tick
-          feed Tick st
+          feed Tick st >>= sweepParked
       go tick st'
     feed i st0 = do
       now <- clock
@@ -292,27 +368,45 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
         logInfo cfg.logger . cs $ "Dropping " <> show pr <> ": " <> show r
         atomically $ modifyTVar' stats $ \s -> s {dropped = r : s.dropped}
         killPeer pr
-      Store ht h b -> do
-        counted b
-        atomically (writeTQueue storeQ (ht, h, b))
-      Validate ht _ b -> do
-        counted b
-        atomically (writeTQueue validateQ (ht, b, Nothing))
+      Store ht h _ -> atomically (writeTQueue storeQ (ht, h))
+      Validate ht h _ -> atomically (writeTQueue validateQ (ht, h, Nothing))
+      Discard h -> atomically (modifyTVar' parked (Map.delete h))
       Rebuild p h ht -> case Map.lookup (p, h) st0.compacts of
         Nothing -> return ()
         Just cb -> do
-          c <- fromVerdict <$> app.reconstruct cb
+          c <- app.reconstruct cb >>= fromVerdict h
           atomically (writeTQueue cmds (CmdRebuilt p h ht c))
       Invalid ht h ->
         logWarn cfg.logger . cs $ "Invalid block " <> show h <> " at height " <> show ht
-    counted b = atomically $ modifyTVar' stats $ \s ->
-      s {handed = s.handed + 1, bytes = s.bytes + B.length (encode b)}
+    -- every five seconds, the parked blocks that the machine let go of
+    -- without saying so (above a fork that replaced them) and that are
+    -- older than half a minute
+    sweepParked st0
+      | st0.sweep < 50 = return st0 {sweep = st0.sweep + 1}
+      | otherwise = do
+          now <- clock
+          atomically . modifyTVar' parked $
+            Map.filterWithKey (\h (t, _, _) -> now - t < 30000000 || holds h st0.machine)
+          return st0 {sweep = 0}
     command = \case
       CmdMode m -> \st0 -> refresh st0 >>= feed (SetMode m)
       CmdTip -> refresh
       CmdStored h -> feed (Stored h)
       CmdValidated ht ok -> feed (Validated ht ok)
       CmdRebuilt p h ht c -> \st0 -> whole c >> feed (Rebuilt p h ht c) st0
+      CmdInvalid bn -> feed (Invalidated (fromIntegral bn.height) (headerHash bn.header))
+      CmdArrived p h size -> \st0 -> case lookup p st0.peerIds of
+        -- a block of a peer that is gone, or never was ours
+        Nothing -> atomically (modifyTVar' parked (Map.delete h)) >> return st0
+        Just i -> do
+          -- the machine knows the height of a block it asked for
+          ht <-
+            if null (flightsOf h st0.machine)
+              then heightOnChain h
+              else return Nothing
+          feed (Received i h ht size ()) st0
+      CmdPeer e -> peerEvent e
+      CmdChain e -> chainEvent e
     whole = \case
       CompactComplete {} -> atomically $ modifyTVar' stats $ \s -> s {rebuilt = s.rebuilt + 1}
       _ -> return ()
@@ -320,16 +414,17 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
       ht <- tipHeight'
       ib <- app.initialBlockDownload
       feed (SetTip ht ib) st0
-    nodeEvent e st0 = case e of
-      ChainEvent (ChainBestBlock _) -> newBest st0
+    chainEvent e st0 = case e of
+      ChainBestBlock _ -> newBest st0
       -- the headers are synced: every peer is asked where its chain is,
       -- as Bitcoin Core asks every peer once its best header is recent;
       -- until then a peer is known from its first answer and its
       -- announcements
-      ChainEvent (ChainSynced _) -> mapM_ (askHeaders . fst) st0.peerIds >> return st0
-      PeerEvent (PeerConnected p)
+      ChainSynced _ -> mapM_ (askHeaders . fst) st0.peerIds >> return st0
+    peerEvent e st0 = case e of
+      PeerConnected p
         | not p.driven -> connected p st0
-      PeerEvent (PeerDisconnected p)
+      PeerDisconnected p
         | Just i <- lookup p st0.peerIds -> do
             st1 <- feed (Disconnected i) st0
             return
@@ -339,7 +434,7 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
                   infos = Map.delete i st1.infos,
                   compacts = Map.filterWithKey (\(q, _) _ -> q /= i) st1.compacts
                 }
-      PeerEvent (PeerMessage p m)
+      PeerMessage p m
         | Just i <- lookup p st0.peerIds -> message i m st0
       _ -> return st0
     connected p st0 = do
@@ -363,14 +458,6 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
       loc <- chainLocator cfg.node.chain from
       sendMessage (MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero}) p
     message i m st0 = case m of
-      MBlock b -> do
-        let h = headerHash b.header
-        -- the machine knows the height of a block it asked for
-        ht <-
-          if null (flightsOf h st0.machine)
-            then heightOnChain h
-            else return Nothing
-        feed (Received i h ht (B.length (encode b)) b) st0
       MNotFound (H.NotFound ivs) ->
         feed (NotFound i [BlockHash v.invHash | v <- ivs, isBlockInv v.invType]) st0
       MHeaders (Headers hs) -> case reverse hs of
@@ -393,7 +480,7 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
       MBlockTxn bt -> case Map.lookup (i, bt.hash) st0.compacts of
         Nothing -> return st0
         Just cb -> do
-          c <- fromVerdict <$> app.complete cb bt.transactions
+          c <- app.complete cb bt.transactions >>= fromVerdict bt.hash
           whole c
           ht <- fromMaybe 0 <$> heightOnChain bt.hash
           feed (Filled i bt.hash ht c) st0 {compacts = Map.delete (i, bt.hash) st0.compacts}
@@ -460,8 +547,13 @@ runLoop cfg app sub cmds stats storeQ validateQ = start
     clock = round . (* 1000000) <$> getPOSIXTime
     zero = "0000000000000000000000000000000000000000000000000000000000000000"
     isBlockInv t = t == InvBlock || t == InvWitnessBlock
-    fromVerdict = \case
-      P.CompactInvalid -> CompactInvalid
-      P.CompactFailed -> CompactFailed
-      P.CompactMissing ixs -> CompactMissing ixs
-      P.CompactComplete b -> CompactComplete (B.length (encode b)) b
+    -- a whole block from a compact block is parked like any other
+    fromVerdict h = \case
+      P.CompactInvalid -> return CompactInvalid
+      P.CompactFailed -> return CompactFailed
+      P.CompactMissing ixs -> return (CompactMissing ixs)
+      P.CompactComplete b -> do
+        now <- clock
+        let size = B.length (encode b)
+        atomically (modifyTVar' parked (Map.insert h (now, size, b)))
+        return (CompactComplete size ())
