@@ -444,6 +444,9 @@ withNode cfg action =
       withPublisher $ \chainPub ->
         withSubscription chainPub $ \chainSub ->
           withChain (chainConfig chainPub) $ \chain -> do
+            -- the anti-DoS threshold and the finalization count from the
+            -- tip of the application
+            applicationTip >>= chainNewTip chain
             shared <- newShared
             withPeerMgr (peerMgrConfig chain shared peerPub) $ \peerMgr ->
               withAsync (chainEvents peerMgr chainSub cfg.pub) $ \a1 ->
@@ -452,6 +455,8 @@ withNode cfg action =
                   link a2
                   action Node {peerMgr = peerMgr, chain = chain}
   where
+    applicationTip = case (P.machine cfg.net, cfg.application) of
+      (P.SomeMachine m, ApplicationFor f) -> (f m).tip
     chainConfig pub =
       ChainConfig
         { db = cfg.db,
@@ -500,9 +505,15 @@ withNode cfg action =
 -- headers, the oldest first, the last one being the new tip. Each peer is
 -- told as the reference node would tell it: with a compact block, headers
 -- or an inventory, by what it asked for, and not at all of a block that it
--- has. The application calls this after 'tip' changed.
+-- has. The application calls this after 'tip' changed. The chain is told
+-- too ('chainNewTip'): the anti-DoS threshold of Bitcoin Core and the
+-- finalization of Bitcoin Cash Node count from the tip.
 nodeNewTip :: Node -> [BlockHeader] -> IO ()
-nodeNewTip node = peerMgrNotify node.peerMgr . NewTip
+nodeNewTip node hs = do
+  case reverse hs of
+    lastH : _ -> chainNewTip node.chain (headerHash lastH)
+    [] -> return ()
+  peerMgrNotify node.peerMgr (NewTip hs)
 
 -- | Tell the peers of a transaction that the mempool of the application
 -- took, for those that want it: it is announced with the next batch of

@@ -44,7 +44,9 @@ library
       Haskoin.Node.Block
       Haskoin.Node.Chain
       Haskoin.Node.Chain.Database
+      Haskoin.Node.Chain.Finalization
       Haskoin.Node.Chain.HeadersSync
+      Haskoin.Node.Chain.Receive
       Haskoin.Node.Chain.Sync
       Haskoin.Node.Compact
       Haskoin.Node.Driver

@@ -10,9 +10,12 @@
 --
 -- Headers are stored as 'BlockNode' values in the configured column family, or
 -- the default one, under keys starting with byte @0x90@. The best block is
--- stored under key @0x91@ and a data version under key @0x92@. If the data
--- version does not match, keys @0x90@ and @0x91@ are deleted when the chain
--- starts. Applications that share the database must not use these prefixes.
+-- stored under key @0x91@ and a data version under key @0x92@. The blocks
+-- that the application marked invalid are under @0x93@, and the tips of the
+-- tree of headers, the headers that no stored header follows, under @0x94@.
+-- If the data version does not match, the keys of all these prefixes but
+-- the version are deleted when the chain starts. Applications that share the
+-- database must not use these prefixes.
 --
 -- = Why it works this way
 --
@@ -28,6 +31,20 @@
 --
 -- * __Separate from syncing.__ This module only knows how headers are laid
 --   out on disk. The chain process decides what to store and when.
+--
+-- * __The tips are kept as headers are stored.__ Every write of a header
+--   makes it a tip and its parent no longer one, in the same batch, so that
+--   the set is right whatever wrote the header. Finding the best chain that
+--   avoids a block marked invalid then needs the tips only, a handful, and
+--   not a walk of every stored header (see "Haskoin.Node.Chain").
+--
+-- * __A mark is kept on the block marked, not on its descendants.__ A
+--   header is invalid when a marked block is its ancestor or itself, as the
+--   list of failed blocks of Bitcoin Cash Node (@m_failed_blocks@) says.
+--   Bitcoin Core writes the flag on every descendant instead, which is a walk
+--   of its whole index in memory; here it would be a walk of the database.
+--   The marks are few, the walk to an ancestor is short, and a header stored
+--   after the mark is covered without being written again.
 module Haskoin.Node.Chain.Database
   ( ChainDB (..),
     initChainDB,
@@ -35,6 +52,10 @@ module Haskoin.Node.Chain.Database
     tryHeaders,
     HeadersCheck (..),
     HeadersOutcome (..),
+    getMarks,
+    putMark,
+    deleteMark,
+    getTips,
   )
 where
 
@@ -48,15 +69,21 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Serialize (Serialize (..), getWord8, putWord8)
 import Data.Word (Word32)
-import Database.RocksDB (ColumnFamily, DB)
+import Database.RocksDB (BatchOp, ColumnFamily, DB)
 import Database.RocksDB qualified as R
 import Database.RocksDB.Query
   ( Key,
     KeyValue,
+    deleteOp,
+    deleteOpCF,
     insert,
     insertCF,
     insertOp,
     insertOpCF,
+    matchingAsList,
+    matchingAsListCF,
+    remove,
+    removeCF,
     retrieveCommon,
     writeBatch,
   )
@@ -102,6 +129,78 @@ instance Serialize BestBlockKey where
 
 instance KeyValue BestBlockKey BlockNode
 
+-- | Key of a block marked invalid by the application, or with no hash the
+-- prefix of all of them.
+data MarkKey = MarkKey !BlockHash | MarkBase
+  deriving stock (Eq, Show)
+
+instance Serialize MarkKey where
+  get = getWord8 >>= guard . (== 0x93) >> MarkKey <$> get
+  put (MarkKey bh) = putWord8 0x93 >> put bh
+  put MarkBase = putWord8 0x93
+
+instance Key MarkKey
+
+instance KeyValue MarkKey ()
+
+-- | Key of a tip of the tree of headers, or with no hash the prefix of all
+-- of them.
+data TipKey = TipKey !BlockHash | TipBase
+  deriving stock (Eq, Show)
+
+instance Serialize TipKey where
+  get = getWord8 >>= guard . (== 0x94) >> TipKey <$> get
+  put (TipKey bh) = putWord8 0x94 >> put bh
+  put TipBase = putWord8 0x94
+
+instance Key TipKey
+
+instance KeyValue TipKey ()
+
+-- | The blocks marked invalid.
+getMarks :: ChainDB -> IO [BlockHash]
+getMarks c = do
+  kvs <- case c.cf of
+    Nothing -> matchingAsList c.db MarkBase
+    Just cf -> matchingAsListCF c.db cf MarkBase
+  return [h | (MarkKey h, ()) <- kvs]
+
+-- | Mark a block invalid.
+putMark :: ChainDB -> BlockHash -> IO ()
+putMark c h = insertCommon c (MarkKey h) ()
+
+-- | Take the mark off a block.
+deleteMark :: ChainDB -> BlockHash -> IO ()
+deleteMark c h = case c.cf of
+  Nothing -> remove c.db (MarkKey h)
+  Just cf -> removeCF c.db cf (MarkKey h)
+
+-- | The tips of the tree of headers: the stored headers that no stored
+-- header follows.
+getTips :: ChainDB -> IO [BlockHash]
+getTips c = do
+  kvs <- case c.cf of
+    Nothing -> matchingAsList c.db TipBase
+    Just cf -> matchingAsListCF c.db cf TipBase
+  return [h | (TipKey h, ()) <- kvs]
+
+-- | The writes that store a header: the header, it as a tip, and its parent
+-- no longer one. In a batch of headers that follow one another, each one
+-- takes the place of the one before as a tip, and the batch is applied in
+-- order.
+storeOps :: ChainDB -> BlockNode -> [BatchOp]
+storeOps c bn = case c.cf of
+  Nothing ->
+    [insertOp (nodeKey bn) bn]
+      <> [deleteOp (TipKey bn.header.prev) | not genesis]
+      <> [insertOp (TipKey (headerHash bn.header)) ()]
+  Just cf ->
+    [insertOpCF cf (nodeKey bn) bn]
+      <> [deleteOpCF cf (TipKey bn.header.prev) | not genesis]
+      <> [insertOpCF cf (TipKey (headerHash bn.header)) ()]
+  where
+    genesis = bn.height == 0
+
 -- | Run header functions of haskoin-core against the database.
 runHeaders ::
   ChainDB -> (forall n. (BlockHeaders n) => n a) -> IO a
@@ -115,7 +214,7 @@ newtype HeadersIO a = HeadersIO (ReaderT ChainDB IO a)
 
 -- | Read and write headers in the database.
 instance BlockHeaders HeadersIO where
-  addBlockHeader bn = HeadersIO . ReaderT $ \c -> insertCommon c (nodeKey bn) bn
+  addBlockHeader bn = HeadersIO . ReaderT $ \c -> writeBatch c.db (storeOps c bn)
   getBlockHeader bh =
     HeadersIO . ReaderT $ \c -> retrieveCommon c.db c.cf (BlockHeaderKey bh)
   getBestBlockHeader = HeadersIO . ReaderT $ \c ->
@@ -124,11 +223,7 @@ instance BlockHeaders HeadersIO where
       Just b -> return b
   setBestBlockHeader bn = HeadersIO . ReaderT $ \c -> insertCommon c BestBlockKey bn
   addBlockHeaders bns =
-    HeadersIO . ReaderT $ \c -> writeBatch c.db $ map (op c) bns
-    where
-      op c bn = case c.cf of
-        Nothing -> insertOp (nodeKey bn) bn
-        Just cf -> insertOpCF cf (nodeKey bn) bn
+    HeadersIO . ReaderT $ \c -> writeBatch c.db $ concatMap (storeOps c) bns
 
 -- | Run header functions of haskoin-core against the database without
 -- writing to it: what they read comes from the database, and what they
@@ -185,6 +280,9 @@ data HeadersOutcome
     HeadersTooEarly !String
   | -- | one is invalid, for this reason
     HeadersBad !String
+  | -- | one was marked invalid by the application
+    -- ('Haskoin.Node.Chain.chainMarkInvalid'), for this reason
+    HeadersMarked !String
   deriving stock (Eq, Show)
 
 -- | The result of 'Haskoin.Node.Chain.chainCheckHeaders': the outcome, and
@@ -210,9 +308,10 @@ insertCommon c k v = case c.cf of
   Nothing -> insert c.db k v
   Just cf -> insertCF c.db cf k v
 
--- | Version of the data layout.
+-- | Version of the data layout. Version 2 added the tips, which a store of
+-- version 1 does not have: it is purged, and its headers are synced again.
 dataVersion :: Word32
-dataVersion = 1
+dataVersion = 2
 
 -- | Prepare the database for a network. If its data version is not the
 -- current one, headers and best block are deleted first. An empty database
@@ -227,16 +326,17 @@ initChainDB net c = do
     addBlockHeader (genesisNode net)
     setBestBlockHeader (genesisNode net)
 
--- | Delete headers and best block from the column family that holds the
--- chain. Keys are deleted one at a time as the iterator walks them, so that
--- memory use does not grow with the size of the database.
+-- | Delete headers, best block, marks and tips from the column family that
+-- holds the chain. Keys are deleted one at a time as the iterator walks
+-- them, so that memory use does not grow with the size of the database. The
+-- version, at @0x92@ between them, is passed over.
 purgeChainDB :: ChainDB -> IO ()
 purgeChainDB c = withIter $ \it -> do
   R.iterSeek it (B.singleton 0x90)
   let go =
         R.iterKey it >>= \case
-          Just k | B.take 1 k `elem` [B.singleton 0x90, B.singleton 0x91] -> do
-            case c.cf of
+          Just k | B.take 1 k `elem` map B.singleton [0x90 .. 0x94] -> do
+            when (B.take 1 k /= B.singleton 0x92) $ case c.cf of
               Nothing -> R.delete c.db k
               Just cf -> R.deleteCF c.db cf k
             R.iterNext it

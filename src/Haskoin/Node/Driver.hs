@@ -700,6 +700,9 @@ headersVerdict m chk = case chk.outcome of
     P.BitcoinCore _ -> P.HeadersTimeFuture
     P.BitcoinCashNode _ -> P.HeadersRejected 0 (T.pack e)
   HeadersBad e -> P.HeadersInvalid (T.pack e)
+  HeadersMarked e -> case m of
+    P.BitcoinCore _ -> P.HeadersCachedInvalid
+    P.BitcoinCashNode _ -> P.HeadersRejected 0 (T.pack e)
 
 -- | Whether the effects of a step say that the machine kept the headers it
 -- was given. Bitcoin Core says so; Bitcoin Cash Node keeps every valid

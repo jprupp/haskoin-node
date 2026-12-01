@@ -99,39 +99,57 @@ module Haskoin.Node.Chain
     chainBlocksAnnounced,
     chainSync,
     chainThen,
+
+    -- * Invalid blocks, tips and the application
+    ChainTip (..),
+    chainMarkInvalid,
+    chainReconsider,
+    chainIsInvalid,
+    chainTips,
+    chainNewTip,
+    chainActiveTip,
+    chainFinalized,
   )
 where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
-import Control.Monad (filterM, unless, void, when)
+import Control.Monad (filterM, forM, forM_, unless, void, when)
 import Data.Function (on)
 import Data.Functor ((<&>))
 import Data.List (isPrefixOf)
-import Data.List.NonEmpty qualified as NE
-import Data.Maybe (isJust, isNothing)
+import Data.Int (Int64)
+import Data.List (sortOn)
+import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe)
 import Data.String.Conversions (cs)
 import Data.Text (Text)
 import Data.Time.Clock
-import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Database.RocksDB (ColumnFamily, DB)
 import Haskoin
 import Haskoin.Node.Chain.Database
   ( ChainDB (..),
     HeadersCheck (..),
     HeadersOutcome (..),
+    deleteMark,
+    getMarks,
+    getTips,
     initChainDB,
+    putMark,
     runHeaders,
     tryHeaders,
   )
+import Haskoin.Node.Chain.Finalization qualified as F
+import Haskoin.Node.Chain.HeadersSync (SyncSeed (..), headersSyncParams, newHeadersSync)
+import Haskoin.Node.Chain.Receive
 import Haskoin.Node.Chain.Sync
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (loopForever)
 import Haskoin.Node.Peer
 import Haskoin.Node.PeerMgr (myVersion)
 import NQE
-import System.Random (randomRIO)
+import System.Random (randomIO, randomRIO)
 
 -- | Configuration for chain syncing process.
 data ChainConfig = ChainConfig
@@ -167,6 +185,14 @@ data ChainMessage
     ChainCommit !HeadersCheck !(Listen ())
   | -- | reply once every previous message has been handled
     ChainSyncMsg !(Listen ())
+  | -- | the application found this block invalid; reply whether it was
+    -- marked
+    ChainMark !BlockHash !(Listen Bool)
+  | -- | take the marks off this block, its ancestors and descendants; reply
+    -- whether there was one
+    ChainUnmark !BlockHash !(Listen Bool)
+  | -- | the tip of the blocks that the application validated moved here
+    ChainNewTip !BlockHash
 
 -- | Events originating from chain syncing process.
 data ChainEvent
@@ -175,6 +201,29 @@ data ChainEvent
   | -- | chain is in sync with the network; published only once, with the best
     -- block at that time
     ChainSynced !BlockNode
+  | -- | the application marked this block invalid: it and every header
+    -- that descends from it are never followed again. A 'ChainBestBlock'
+    -- comes first when the best header was one of them. A downloader drops
+    -- its requests for the blocks that descend from this one.
+    ChainInvalidated !BlockNode
+  | -- | the marks on this block, its ancestors and its descendants were
+    -- taken off; a 'ChainBestBlock' comes first if their chain is now the
+    -- best
+    ChainReconsidered !BlockNode
+  deriving stock (Eq, Show)
+
+-- | A tip of the tree of headers: a header that no stored header follows,
+-- as @getchaintips@ of the reference nodes lists them. The best header is
+-- one of them, unless it was marked.
+data ChainTip = ChainTip
+  { node :: !BlockNode,
+    -- | the header is marked invalid or descends from a marked block
+    invalid :: !Bool,
+    -- | the best header that is not marked on the branch of this tip: the
+    -- tip itself when it is valid, otherwise the parent of the lowest mark
+    -- under it
+    valid :: !BlockNode
+  }
   deriving stock (Eq, Show)
 
 -- | Handle to a running chain process. Obtain one with 'withChain', or from
@@ -198,7 +247,19 @@ data ChainState = ChainState
   { -- | which peers to ask for headers
     sync :: !(SyncState Peer),
     -- | has the header chain ever been considered synced?
-    beenInSync :: !Bool
+    beenInSync :: !Bool,
+    -- | what the chain keeps for each peer while it takes its headers
+    receivers :: ![(Peer, Receiver)],
+    -- | the blocks that the application marked invalid
+    marks :: ![BlockNode],
+    -- | the tip of the blocks that the application validated
+    active :: !BlockNode,
+    -- | the final block of Bitcoin Cash Node ("Haskoin.Node.Chain.Finalization")
+    finalized :: !(Maybe BlockNode),
+    -- | when the headers of the last two hours were received
+    arrivals :: !F.Received,
+    -- | when the chain started
+    started :: !UTCTime
   }
 
 -- | Where the headers of a configuration are stored.
@@ -228,10 +289,23 @@ withChain ::
 withChain cfg action = do
   (inbox, mailbox) <- newMailbox
   now <- getCurrentTime
-  st <- newTVarIO ChainState {sync = emptySync now, beenInSync = False}
+  initChainDB cfg.net (configDB cfg)
+  marked <- getMarks (configDB cfg)
+  markNodes <- catMaybes <$> mapM (\h -> runHeaders (configDB cfg) (getBlockHeader h)) marked
+  st <-
+    newTVarIO
+      ChainState
+        { sync = emptySync now,
+          beenInSync = False,
+          receivers = [],
+          marks = markNodes,
+          active = genesisNode cfg.net,
+          finalized = Nothing,
+          arrivals = F.noneReceived,
+          started = now
+        }
   owner <- newOwner "Chain"
   let ch = Chain {config = cfg, mailbox = mailbox, state = st, owner = owner}
-  initChainDB cfg.net (configDB cfg)
   withAsync (withClock cfg.timeout mailbox (run ch inbox)) $ \a ->
     link a >> action ch
   where
@@ -253,6 +327,14 @@ chainEvent ch e = do
       logInfo
         ch.config.logger
         ("Headers in sync at height " <> cs (show b.height))
+    ChainInvalidated b ->
+      logWarn
+        ch.config.logger
+        ("Block marked invalid at height " <> cs (show b.height) <> ": " <> blockHashToHex (headerHash b.header))
+    ChainReconsidered b ->
+      logInfo
+        ch.config.logger
+        ("Marks taken off at height " <> cs (show b.height) <> ": " <> blockHashToHex (headerHash b.header))
   publish e ch.config.pub
 
 -- | Handle a message sent to the chain process.
@@ -260,18 +342,38 @@ chainMessage :: Chain -> ChainMessage -> IO ()
 chainMessage ch = \case
   ChainPeerConnected p -> do
     logDebug ch.config.logger ("Connected peer " <> p.label)
-    update ch (peerConnected p)
-    syncNext ch
+    known <- isJust <$> getStatus ch p
+    unless known $ do
+      -- Bitcoin Cash Node asks for headers announcements right after the
+      -- handshake (@VERACK@); Bitcoin Core once the peer has shown a chain
+      -- with the minimum work ('receiveAfter')
+      when (rulesOf ch.config.net == BchnRules) $ MSendHeaders `sendMessage` p
+      now <- getCurrentTime
+      best <- withDB ch getBestBlockHeader
+      -- Both nodes ask one peer at a time while the best header is more
+      -- than a day old, and every peer once it is not
+      -- (@m_best_header->Time() > NodeClock::now() - 24h@).
+      if now `diffUTCTime` blockTime best < 24 * 3600
+        then do
+          update ch (peerConnectedIdle p)
+          sendGetHeaders ch now p =<< startOf ch best
+        else do
+          update ch (peerConnected p)
+          syncNext ch
   ChainPeerDisconnected p -> do
     logDebug ch.config.logger ("Disconnected peer " <> p.label)
     releaseIfSyncing ch p
     update ch (peerDisconnected p)
+    atomically . modifyTVar ch.state $ \s -> s {receivers = filter ((/= p) . fst) s.receivers}
     syncNext ch
   ChainHeaders p hs -> whenConnected ch p (processHeaders ch p hs)
   ChainBlocksAnnounced p bhs -> whenConnected ch p (processAnnouncement ch p bhs)
   ChainPing -> checkSync ch
   ChainCommit chk r -> commitHeaders ch chk >> atomically (r ())
   ChainSyncMsg r -> atomically (r ())
+  ChainMark h r -> markInvalid ch h >>= atomically . r
+  ChainUnmark h r -> reconsider ch h >>= atomically . r
+  ChainNewTip h -> newTip ch h
 
 -- | Ignore messages from peers that are not connected, or that are being
 -- disconnected for misbehaving.
@@ -285,49 +387,189 @@ whenConnected ch p go =
     ignore why =
       logDebug ch.config.logger ("Ignoring peer " <> why <> ": " <> p.label)
 
--- | Import headers sent by a peer.
+-- | Take the headers of a peer, as the reference node of the network does
+-- ("Haskoin.Node.Chain.Receive"): check them, feed a low-work sync, start
+-- one, or validate and store them, and do what follows.
 --
--- An empty message from the syncing peer means it has nothing more. Headers
--- that do not connect mean the node missed an announcement, so the peer is
--- asked for headers. Invalid headers disconnect the peer. After a full
--- message of 'maxHeadersSize' headers the peer is asked for more, and after a
--- shorter one the syncing peer is done.
+-- The turn of the syncing peer goes on while a @getheaders@ is sent to it
+-- for more, and ends otherwise: when it has nothing more, when its chain has
+-- too little work and its message was not full, when its low-work sync ends,
+-- and when a full message brings no header the node did not have.
 processHeaders :: Chain -> Peer -> [BlockHeader] -> IO ()
-processHeaders ch p [] = do
-  logDebug ch.config.logger ("No headers from peer " <> p.label)
-  update ch (gotHeaders p)
-  syncing <- isSyncing ch p
-  when syncing $ finish ch p
-processHeaders ch p hs@(h : rest) = do
-  logDebug
-    ch.config.logger
-    ("Processing " <> cs (show (length hs)) <> " headers from peer " <> p.label)
-  withDB ch (getBlockHeader h.prev) >>= \case
-    Nothing -> do
-      logDebug
-        ch.config.logger
-        ("Headers from peer " <> p.label <> " do not connect")
-      update ch (requestSync p)
-      syncNext ch
-      askAnnouncer ch p
-    Just _ -> do
-      update ch (gotHeaders p)
-      -- Stored headers form a tree from genesis, so the batch brings nothing
-      -- new exactly when its last header is stored already.
-      known <- isJust <$> chainGetBlock ch (headerHash (NE.last (h NE.:| rest)))
-      importHeaders ch hs >>= \case
-        Left e -> misbehaving ch p ("could not connect headers: " <> cs e)
+processHeaders ch p hs = do
+  logDebug ch.config.logger ("Processing " <> cs (show (length hs)) <> " headers from peer " <> p.label)
+  r0 <- getReceiver ch p
+  case receiveEarly net hs r0 of
+    EarlyDone r acts -> setReceiver ch p r >> settle ch p acts
+    EarlyGo r acts pend -> do
+      setReceiver ch p r
+      look <- lookFor pend
+      case receiveLate net look pend r of
+        LateDone r' acts' -> setReceiver ch p r' >> settle ch p (acts <> acts')
+        LateLowWork r' acts' par -> do
+          setReceiver ch p r'
+          lowWorkFrom par look.threshold pend r' >>= \case
+            Nothing -> settle ch p (acts <> acts' <> [Note "No low-work sync: the clock is behind the chain"])
+            Just (r'', acts'') -> setReceiver ch p r'' >> settle ch p (acts <> acts' <> acts'')
+        LateProcess r' acts' pend' -> do
+          setReceiver ch p r'
+          acts'' <- store pend' r'
+          settle ch p (acts <> acts' <> acts'')
+  where
+    net = ch.config.net
+    lookFor pend = do
+      st <- readTVarIO ch.state
+      let first = listToMaybe pend.headers
+          lastH = listToMaybe (reverse pend.headers)
+      par <- maybe (return Nothing) (chainGetBlock ch . (.prev)) first
+      onBest <- case lastH of
+        Nothing -> return False
+        Just h ->
+          chainGetBlock ch (headerHash h) >>= \case
+            Nothing -> return False
+            Just n -> do
+              best <- chainGetBest ch
+              let onTo top = (== Just n) <$> chainGetAncestor ch n.height top
+              (||) <$> onTo best <*> onTo st.active
+      return Look {parent = par, lastOnBest = onBest, threshold = antiDoSThreshold net st.active}
+    -- @TryLowWorkHeadersSync@: a state from the header where the chain
+    -- starts, with fresh randomness
+    lowWorkFrom par threshold pend r = case headersSyncParams net of
+      Nothing -> return (Just (r, [Note "Ignoring low-work chain"]))
+      Just params -> do
+        seed <- SyncSeed <$> randomIO <*> randomIO <*> randomIO
+        start <- either (const par.header.timestamp) id <$> withDB ch (mtp par)
+        loc <- chainLocator ch par
+        nowMicros <- (\t -> floor (utcTimeToPOSIXSeconds t * 1000000) :: Int64) <$> getCurrentTime
+        case newHeadersSync net params seed par start loc threshold nowMicros of
+          Left e -> do
+            logError ch.config.logger ("Initial headers sync: " <> cs (show e))
+            return Nothing
+          Right st -> return (Just (startLowWork net st pend.headers r))
+    -- validate and store, then what follows
+    store pend r = do
+      known <- case reverse pend.headers of
+        lastH : _ -> isJust <$> chainGetBlock ch (headerHash lastH)
+        [] -> return True
+      refused <- refusal ch pend.headers
+      result <- case refused of
+        Just e -> return (Left e)
+        Nothing -> do
+          arrived ch pend.headers
+          importHeaders ch pend.headers
+      case result of
+        Left e -> do
+          let (r', acts) = afterInvalid (rulesOf net) (classify (rulesOf net) e) r
+          setReceiver ch p r'
+          return (Note ("Headers refused: " <> cs e) : acts)
         Right lst -> do
+          st <- readTVarIO ch.state
+          loc <- chainLocator ch lst
+          let (r', acts, sendHdrs) = receiveAfter net pend lst loc (not st.beenInSync) r
+              full = pend.count == maxHeadersResults
+          setReceiver ch p r'
+          when sendHdrs $ MSendHeaders `sendMessage` p
           syncing <- isSyncing ch p
-          let full = length hs >= fromIntegral maxHeadersSize
-          if
-            | full && syncing && known -> do
-                logDebug ch.config.logger ("No new headers from peer " <> p.label)
-                finish ch p
-            | full && syncing -> requestHeaders ch p (Just lst)
-            | full -> update ch (requestSync p) >> syncNext ch
-            | syncing -> finish ch p
-            | otherwise -> syncNotif ch
+          -- a full message of headers the node had: the peer replays
+          return $
+            if full && syncing && known && not pend.validated
+              then [Note "No new headers"] <> filter (not . isAsk) acts
+              else acts
+    isAsk = \case
+      Ask _ -> True
+      _ -> False
+
+-- | Do what a message of headers comes to, and end the turn of the syncing
+-- peer if nothing more is asked of it.
+settle :: Chain -> Peer -> [Action] -> IO ()
+settle ch p acts = do
+  syncing <- isSyncing ch p
+  now <- getCurrentTime
+  goOn <- or <$> mapM (act now syncing) acts
+  dropped <- (== Just Dropped) <$> getStatus ch p
+  when (syncing && not goOn && not dropped) $ finish ch p
+  syncNext ch
+  where
+    act now syncing = \case
+      Answered -> update ch (gotHeaders p) >> return False
+      Ask loc
+        | syncing -> do
+            update ch (refreshSync now p)
+            sendLocator ch now p loc
+            return True
+        | otherwise -> do
+            s <- (.sync) <$> readTVarIO ch.state
+            when (mayAsk now p s) $ sendLocator ch now p loc
+            return False
+      AskBest -> do
+        update ch (requestSync p)
+        askAnnouncer ch p
+        return False
+      AskBestNow -> do
+        update ch (requestSync p)
+        best <- withDB ch getBestBlockHeader
+        sendGetHeaders ch now p best
+        return False
+      Punish n why -> do
+        r <- getReceiver ch p
+        when (rulesOf ch.config.net == CoreRules || r.score >= banScore) $
+          misbehaving ch p why
+        when (rulesOf ch.config.net == BchnRules && r.score < banScore) $
+          logDebug ch.config.logger ("Peer " <> p.label <> " charged " <> cs (show n) <> ": " <> why)
+        return False
+      LetGo why -> misbehaving ch p why >> return False
+      Note why -> logDebug ch.config.logger ("Peer " <> p.label <> ": " <> why) >> return False
+
+-- | The headers that a run of headers cannot be given, whatever their own
+-- validity: one that is marked invalid (@duplicate@), the first new one on
+-- a marked block (@bad-prevblk@), and under the rules of Bitcoin Cash Node
+-- the first new one that leaves the chain below the final block
+-- (@bad-header-finalization@). 'Nothing' when none.
+refusal :: Chain -> [BlockHeader] -> IO (Maybe String)
+refusal ch hs = do
+  st <- readTVarIO ch.state
+  if null st.marks && isNothing st.finalized
+    then return Nothing
+    else go st hs
+  where
+    go _ [] = return Nothing
+    go st (h : rest) =
+      chainGetBlock ch (headerHash h) >>= \case
+        Just n -> do
+          bad <- markedUnder ch st.marks n
+          if bad then return (Just "duplicate: block was marked invalid") else go st rest
+        Nothing ->
+          chainGetBlock ch h.prev >>= \case
+            Nothing -> return Nothing
+            Just par -> do
+              bad <- markedUnder ch st.marks par
+              final <- case st.finalized of
+                Just f -> (/= Just f) <$> chainGetAncestor ch f.height par
+                Nothing -> return False
+              return $
+                if
+                  | bad -> Just "bad-prevblk: parent was marked invalid"
+                  | final -> Just "bad-header-finalization: forks below the final block"
+                  | otherwise -> Nothing
+
+-- | Remember when new headers arrived, for the finalization of Bitcoin Cash
+-- Node: the batch, from its first header that the chain does not have.
+arrived :: Chain -> [BlockHeader] -> IO ()
+arrived ch hs = forM_ (F.finalizationParams ch.config.net) $ \params -> do
+  fresh <- filterM (fmap isNothing . chainGetBlock ch . headerHash) hs
+  case (fresh, reverse fresh) of
+    (first : _, lastH : _) ->
+      chainGetBlock ch first.prev >>= \case
+        Nothing -> return ()
+        Just par -> do
+          now <- getCurrentTime
+          let top = par.height + fromIntegral (length fresh)
+              lastNode = BlockNode {header = lastH, height = top, work = 0, skip = headerHash lastH}
+          -- the node of the last header is stored by the import; only its
+          -- height and hash are read
+          atomically . modifyTVar ch.state $ \s ->
+            s {arrivals = F.received now (par.height + 1) lastNode (F.prune params now s.arrivals)}
+    _ -> return ()
 
 -- | A peer announced blocks in an inventory message. If any is unknown, ask
 -- the peer for headers.
@@ -398,19 +640,24 @@ syncNext ch = do
           logDebug ch.config.logger ("Syncing against peer " <> p.label)
           now <- getCurrentTime
           best <- withDB ch getBestBlockHeader
+          s' <- (.sync) <$> readTVarIO ch.state
           update ch (startSync now (syncDeadline ch.config.net now best) p)
-          requestHeaders ch p Nothing
+          -- a request in flight to the peer starts the turn: its answer is
+          -- awaited, and no second one is sent (@MaybeSendGetHeaders@)
+          if mayAsk now p s'
+            then requestHeaders ch p Nothing
+            else update ch (refreshSync now p)
         False -> do
           logDebug ch.config.logger ("Could not lock peer: " <> p.label)
           go ps
 
 -- | Ask the syncing peer for the headers after the given block, or after the
--- best block.
+-- parent of the best block ('startOf').
 requestHeaders :: Chain -> Peer -> Maybe BlockNode -> IO ()
 requestHeaders ch p after = do
   now <- getCurrentTime
   update ch (refreshSync now p)
-  bn <- maybe (withDB ch getBestBlockHeader) return after
+  bn <- maybe (withDB ch getBestBlockHeader >>= startOf ch) return after
   sendGetHeaders ch now p bn
 
 -- | Send a peer a request for the headers after the given block, and record
@@ -429,25 +676,33 @@ sendGetHeaders ch now p bn =
       logError ch.config.logger ("No block locator at height " <> cs (show bn.height) <> ": " <> cs e)
       misbehaving ch p "no block locator to ask for headers"
     Right loc -> do
-      update ch (askHeaders now p)
-      logDebug
-        ch.config.logger
-        ( "Requesting headers after height "
-            <> cs (show bn.height)
-            <> " from peer "
-            <> p.label
-        )
-      MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero}
-        `sendMessage` p
+      logDebug ch.config.logger ("Requesting headers after height " <> cs (show bn.height) <> " from peer " <> p.label)
+      sendLocator ch now p loc
+
+-- | Send a peer a request for the headers after a locator, and record it as
+-- in flight.
+sendLocator :: Chain -> UTCTime -> Peer -> [BlockHash] -> IO ()
+sendLocator ch now p loc = do
+  update ch (askHeaders now p)
+  MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero} `sendMessage` p
   where
     zero = "0000000000000000000000000000000000000000000000000000000000000000"
 
--- | The syncing peer has no more headers. Ask it to announce new blocks with
--- headers, release it, and move on.
+-- | Where a first request for headers starts: the parent of the best
+-- header, so that a peer at the same tip answers with one header and not
+-- none, and the node learns its best block, as both reference nodes do
+-- (@pindexStart->pprev@).
+startOf :: Chain -> BlockNode -> IO BlockNode
+startOf ch best = maybe best id <$> chainGetBlock ch best.header.prev
+
+-- | The time of a header.
+blockTime :: BlockNode -> UTCTime
+blockTime bn = posixSecondsToUTCTime (fromIntegral bn.header.timestamp)
+
+-- | The syncing peer has no more headers. Release it, and move on.
 finish :: Chain -> Peer -> IO ()
 finish ch p = do
   logDebug ch.config.logger ("Releasing syncing peer " <> p.label)
-  MSendHeaders `sendMessage` p
   update ch (finishSync p)
   void (releasePeer ch.owner p)
   syncNext ch
@@ -492,20 +747,26 @@ chainCheckHeaders ch hs = case hs of
     | otherwise ->
         chainGetBlock ch first.prev >>= \case
           Nothing -> bad HeadersUnconnected
-          Just _ -> do
-            now <- getCurrentTime
-            let timestamp = floor (utcTimeToPOSIXSeconds now)
-            (result, added, _) <- tryHeaders (configDB ch.config) (connectBlocks net timestamp hs)
-            -- The trial stores every header that it connects, also one that
-            -- the database has: only the others are new.
-            fresh <- filterM (fmap isNothing . chainGetBlock ch . headerHash . (.header)) added
-            return $ case result of
-              Right (lst : _) -> HeadersCheck {outcome = HeadersConnect lst, fresh}
-              Right [] -> HeadersCheck {outcome = HeadersUnconnected, fresh = []}
-              Left e
-                | "Invalid header timestamp" `isPrefixOf` e -> HeadersCheck {outcome = HeadersTooEarly e, fresh}
-                | otherwise -> HeadersCheck {outcome = HeadersBad e, fresh}
+          Just _ ->
+            refusal ch hs >>= \case
+              Just e
+                | "duplicate" `isPrefixOf` e -> bad (HeadersMarked e)
+                | otherwise -> bad (HeadersBad e)
+              Nothing -> trial
   where
+    trial = do
+      now <- getCurrentTime
+      let timestamp = floor (utcTimeToPOSIXSeconds now)
+      (result, added, _) <- tryHeaders (configDB ch.config) (connectBlocks net timestamp hs)
+      -- The trial stores every header that it connects, also one that
+      -- the database has: only the others are new.
+      fresh <- filterM (fmap isNothing . chainGetBlock ch . headerHash . (.header)) added
+      return $ case result of
+        Right (lst : _) -> HeadersCheck {outcome = HeadersConnect lst, fresh}
+        Right [] -> HeadersCheck {outcome = HeadersUnconnected, fresh = []}
+        Left e
+          | "Invalid header timestamp" `isPrefixOf` e -> HeadersCheck {outcome = HeadersTooEarly e, fresh}
+          | otherwise -> HeadersCheck {outcome = HeadersBad e, fresh}
     net = ch.config.net
     bad o = return HeadersCheck {outcome = o, fresh = []}
     chained (a : b : rest) = headerHash a == b.prev && chained (b : rest)
@@ -593,6 +854,217 @@ withClock to mbox go =
     clock = loopForever $ do
       threadDelay =<< randomRIO (upper `div` 10, upper)
       ChainPing `send` mbox
+
+-- | What the chain keeps for a peer.
+getReceiver :: Chain -> Peer -> IO Receiver
+getReceiver ch p = maybe newReceiver id . lookup p . (.receivers) <$> readTVarIO ch.state
+
+setReceiver :: Chain -> Peer -> Receiver -> IO ()
+setReceiver ch p r = atomically . modifyTVar ch.state $ \s ->
+  s {receivers = (p, r) : filter ((/= p) . fst) s.receivers}
+
+-- | Whether a stored header is marked, or descends from a marked block.
+markedUnder :: Chain -> [BlockNode] -> BlockNode -> IO Bool
+markedUnder ch ms n = or <$> mapM under ms
+  where
+    under m
+      | m.height > n.height = return False
+      | otherwise = (== Just m) <$> chainGetAncestor ch m.height n
+
+-- | The lowest marked block under a stored header, or itself.
+lowestMark :: Chain -> [BlockNode] -> BlockNode -> IO (Maybe BlockNode)
+lowestMark ch ms n = do
+  below <- filterM (\m -> markedUnder ch [m] n) ms
+  return (listToMaybe (sortOn (.height) below))
+
+-- | The tips of the tree of headers, each with the best header on its
+-- branch that no mark covers.
+tipsOf :: Chain -> [BlockNode] -> IO [ChainTip]
+tipsOf ch ms = do
+  hashes <- getTips (configDB ch.config)
+  nodes <- catMaybes <$> mapM (chainGetBlock ch) hashes
+  forM nodes $ \n ->
+    lowestMark ch ms n >>= \case
+      Nothing -> return ChainTip {node = n, invalid = False, valid = n}
+      Just m -> do
+        par <- maybe (genesisNode ch.config.net) id <$> chainGetBlock ch m.header.prev
+        return ChainTip {node = n, invalid = True, valid = par}
+
+-- | The best header that no mark covers (@RecalculateBestHeader@): the
+-- valid tip of the application if it is not marked, then the valid part of
+-- each branch, the one with the most work.
+bestValid :: Chain -> [BlockNode] -> IO BlockNode
+bestValid ch ms = do
+  st <- readTVarIO ch.state
+  activeBad <- markedUnder ch ms st.active
+  let start = if activeBad then genesisNode ch.config.net else st.active
+  tips <- tipsOf ch ms
+  return (foldl chooseBest start (map (.valid) tips))
+
+-- | Set the best header, and publish it if it changed.
+resetBest :: Chain -> BlockNode -> IO ()
+resetBest ch best' = do
+  before <- withDB ch getBestBlockHeader
+  when (before.header /= best'.header) $ do
+    withDB ch (setBestBlockHeader best')
+    chainEvent ch (ChainBestBlock best')
+
+-- | Mark a block invalid (@InvalidateBlock@, @InvalidBlockFound@): it and
+-- its descendants are never followed again, and the best header moves to
+-- the best one that is not marked. The genesis block, and a block whose
+-- header the chain does not have, cannot be marked.
+markInvalid :: Chain -> BlockHash -> IO Bool
+markInvalid ch h =
+  chainGetBlock ch h >>= \case
+    Just n | n.height > 0 -> do
+      st <- readTVarIO ch.state
+      let ms = n : filter (/= n) st.marks
+      putMark (configDB ch.config) h
+      atomically . modifyTVar ch.state $ \s -> s {marks = ms}
+      -- a final block that the mark covers goes back to the parent of the
+      -- mark, as a disconnected final block does in Bitcoin Cash Node
+      forM_ st.finalized $ \f -> do
+        covered <- markedUnder ch [n] f
+        when covered $ do
+          par <- chainGetBlock ch n.header.prev
+          atomically . modifyTVar ch.state $ \s -> s {finalized = par}
+      best <- withDB ch getBestBlockHeader
+      bad <- markedUnder ch [n] best
+      when bad $ bestValid ch ms >>= resetBest ch
+      chainEvent ch (ChainInvalidated n)
+      syncNotif ch
+      return True
+    _ -> return False
+
+-- | Take the marks off a block, its descendants and its ancestors
+-- (@ResetBlockFailureFlags@), and choose the best header again.
+reconsider :: Chain -> BlockHash -> IO Bool
+reconsider ch h =
+  chainGetBlock ch h >>= \case
+    Nothing -> return False
+    Just n -> do
+      st <- readTVarIO ch.state
+      gone <- filterM (\m -> (||) <$> markedUnder ch [m] n <*> markedUnder ch [n] m) st.marks
+      forM_ gone $ \m -> deleteMark (configDB ch.config) (headerHash m.header)
+      let ms = filter (`notElem` gone) st.marks
+      atomically . modifyTVar ch.state $ \s -> s {marks = ms}
+      unless (null gone) $ do
+        bestValid ch ms >>= resetBest ch
+        chainEvent ch (ChainReconsidered n)
+      return (not (null gone))
+
+-- | The tip of the application moved. Under the rules of Bitcoin Cash Node
+-- a block may become final (@FindBlockToFinalize@, @FinalizeBlockInternal@):
+-- the ancestor ten blocks below the tip, or the first one below it whose
+-- header has been known for two hours, never in the first two hours of the
+-- chain, never a marked block, and never one off the chain of the final
+-- block.
+newTip :: Chain -> BlockHash -> IO ()
+newTip ch h =
+  chainGetBlock ch h >>= \case
+    Nothing -> logWarn ch.config.logger ("New tip of the application without its header: " <> blockHashToHex h)
+    Just tip -> do
+      atomically . modifyTVar ch.state $ \s -> s {active = tip}
+      forM_ (F.finalizationParams ch.config.net) $ \params -> do
+        now <- getCurrentTime
+        st <- readTVarIO ch.state
+        let delay = params.finalizationDelay
+            arrivals = F.prune params now st.arrivals
+            receivedAt c = do
+              ts <- forM (F.runsAt c.height arrivals) $ \(t, to) ->
+                chainGetBlock ch (headerHash to.header) >>= \case
+                  Just top -> do
+                    a <- chainGetAncestor ch c.height top
+                    return [t | a == Just c]
+                  Nothing -> return []
+              return (listToMaybe (concat ts))
+            eligible c = maybe True (\t -> now >= delay `addUTCTime` t) <$> receivedAt c
+            walk Nothing = return Nothing
+            walk (Just c)
+              | Just c == st.finalized = return Nothing
+              | otherwise =
+                  eligible c >>= \case
+                    True -> return (Just c)
+                    False -> chainGetBlock ch c.header.prev >>= walk
+        atomically . modifyTVar ch.state $ \s -> s {arrivals = arrivals}
+        candidate <-
+          if now < delay `addUTCTime` st.started || tip.height < params.maxReorgDepth
+            then return Nothing
+            else chainGetAncestor ch (tip.height - params.maxReorgDepth) tip >>= walk
+        forM_ candidate $ \c -> do
+          bad <- markedUnder ch st.marks c
+          sameFork <- case st.finalized of
+            Nothing -> return True
+            Just f -> (||) <$> descends c f <*> descends f c
+          already <- case st.finalized of
+            Nothing -> return False
+            Just f -> descends f c
+          if
+            | bad -> logWarn ch.config.logger "Not finalizing a block marked invalid"
+            | not sameFork -> logWarn ch.config.logger "Not finalizing a block off the chain of the final block"
+            | already -> return ()
+            | otherwise -> do
+                logDebug ch.config.logger ("Final block at height " <> cs (show c.height))
+                atomically . modifyTVar ch.state $ \s -> s {finalized = Just c}
+  where
+    -- whether the first descends from the second, or is it
+    descends a b
+      | b.height > a.height = return False
+      | otherwise = (== Just b) <$> chainGetAncestor ch b.height a
+
+-- | Mark a block invalid, as the application found it: it and every
+-- header that descends from it are never followed again, the best header
+-- moves to the best chain that avoids it, and a 'ChainInvalidated' event is
+-- published. A peer that sends a header on it is then judged as the
+-- reference node judges one: Bitcoin Core disconnects it, Bitcoin Cash Node
+-- charges 100 for a new header on it and disconnects an outbound peer that
+-- sends the marked header itself. The mark is kept in the database. 'False'
+-- for the genesis block and for a block whose header the chain does not
+-- have.
+chainMarkInvalid :: Chain -> BlockHash -> IO Bool
+chainMarkInvalid ch h = ChainMark h `query` ch.mailbox
+
+-- | Take the marks off a block, its ancestors and its descendants
+-- (@reconsiderblock@), and choose the best header again. 'False' when no
+-- mark was taken off.
+chainReconsider :: Chain -> BlockHash -> IO Bool
+chainReconsider ch h = ChainUnmark h `query` ch.mailbox
+
+-- | Whether a header is marked invalid or descends from a marked block.
+-- 'False' for a header the chain does not have.
+chainIsInvalid :: Chain -> BlockHash -> IO Bool
+chainIsInvalid ch h =
+  chainGetBlock ch h >>= \case
+    Nothing -> return False
+    Just n -> do
+      ms <- (.marks) <$> readTVarIO ch.state
+      markedUnder ch ms n
+
+-- | The tips of the tree of headers, as @getchaintips@ lists them, each with
+-- the best header of its branch that no mark covers. After a mark, the
+-- best of those is the best header, without waiting for a peer.
+chainTips :: Chain -> IO [ChainTip]
+chainTips ch = do
+  ms <- (.marks) <$> readTVarIO ch.state
+  tipsOf ch ms
+
+-- | Tell the chain that the tip of the blocks that the application validated
+-- moved to this block, whose header the chain has. The anti-DoS threshold
+-- of Bitcoin Core counts from it, and Bitcoin Cash Node finalizes blocks
+-- from it. "Haskoin.Node" calls it from 'Haskoin.Node.nodeNewTip' and when
+-- it starts.
+chainNewTip :: Chain -> BlockHash -> IO ()
+chainNewTip ch h = ChainNewTip h `send` ch.mailbox
+
+-- | The tip of the application, as last told ('chainNewTip'); genesis
+-- before.
+chainActiveTip :: Chain -> IO BlockNode
+chainActiveTip ch = (.active) <$> readTVarIO ch.state
+
+-- | The final block of Bitcoin Cash Node, below which no fork is taken;
+-- always 'Nothing' on Bitcoin.
+chainFinalized :: Chain -> IO (Maybe BlockNode)
+chainFinalized ch = (.finalized) <$> readTVarIO ch.state
 
 -- | Get a block header from the block chain. Returns headers on side chains
 -- too; use 'chainBlockMain' to check whether a block is in the main chain.
