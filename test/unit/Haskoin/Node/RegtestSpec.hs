@@ -582,7 +582,14 @@ peerTests impl = do
       addr <- hostAddress c 0
       forM_ [(4, True), (5, False)] $ \(least, synced) ->
         withTestNode net {minimumChainWork = least} [addr] withConnection (setTimeout 600) $ \t -> do
-          _ <- waitForTip c 0 t
+          -- Bitcoin Core stores no header of a chain below the minimum work
+          -- (its anti-DoS threshold); Bitcoin Cash Node stores it
+          if synced || impl == BitcoinCashNode
+            then void (waitForTip c 0 t)
+            else do
+              _ <- waitForPeer t
+              threadDelay 2000000
+              (.height) <$> chainGetBest t.node.chain `shouldReturn` 0
           chainSync t.node.chain
           chainIsSynced t.node.chain `shouldReturn` synced
 

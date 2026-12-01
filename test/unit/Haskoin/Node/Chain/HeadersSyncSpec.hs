@@ -58,11 +58,15 @@ genesisHash = headerHash genesis
 
 -- | The genesis block contributes work too, so one fewer reaches the work.
 firstChain :: [BlockHeader]
-firstChain = generateHeaders net (targetBlocks - 1) genesisHash genesis.version genesis.timestamp (rootOf 0) genesis.bits
+firstChain = fromGenesis (targetBlocks - 1) (rootOf 0)
 
 -- | Two fewer: the work falls short.
 secondChain :: [BlockHeader]
-secondChain = generateHeaders net (targetBlocks - 2) genesisHash genesis.version genesis.timestamp (rootOf 1) genesis.bits
+secondChain = fromGenesis (targetBlocks - 2) (rootOf 1)
+
+-- | Headers on the genesis block, with its version, time and bits.
+fromGenesis :: Int -> Hash256 -> [BlockHeader]
+fromGenesis n root = generateHeaders net n genesisHash genesis.version genesis.timestamp root genesis.bits
 
 testParams :: HeadersSyncParams
 testParams = HeadersSyncParams commitmentPeriod' redownloadBufferSize'
@@ -114,7 +118,9 @@ spec = do
       s1 <-
         checkResult (processNextHeaders net (take 1 firstChain) True s0) Presync True True 0 Nothing $
           Just (headerHash (firstChain !! 0))
-      s2 <- checkResult (processNextHeaders net (drop 1 firstChain) True s1) Redownload True True 0 Nothing (Just genesisHash)
+      s2 <-
+        checkResult (processNextHeaders net (drop 1 firstChain) True s1) Redownload True True 0 Nothing $
+          Just genesisHash
       -- 1 in 2^25 that the bits of the two chains all match
       (targetBlocks `div` fromIntegral commitmentPeriod') `shouldBe` 25
       (r, _) <- return (processNextHeaders net secondChain True s2)
@@ -125,13 +131,22 @@ spec = do
       mapM_
         ( \full -> do
             let s0 = createState testSeed
-            s1 <- checkResult (processNextHeaders net firstChain full s0) Redownload True True 0 Nothing (Just genesisHash)
+            s1 <-
+              checkResult (processNextHeaders net firstChain full s0) Redownload True True 0 Nothing $
+                Just genesisHash
             let buf = fromIntegral redownloadBufferSize'
             s2 <-
               checkResult (processNextHeaders net (take buf firstChain) True s1) Redownload True True 0 Nothing $
                 Just (headerHash (firstChain !! (buf - 1)))
             s3 <-
-              checkResult (processNextHeaders net [firstChain !! buf] True s2) Redownload True True 1 (Just genesisHash) $
+              checkResult
+                (processNextHeaders net [firstChain !! buf] True s2)
+                Redownload
+                True
+                True
+                1
+                (Just genesisHash)
+                $
                 Just (headerHash (firstChain !! buf))
             _ <-
               checkResult
@@ -175,7 +190,8 @@ spec = do
     it "keeps no header from a chain with too little work, and a bit per period at most" $
       property $ \(SeedArb s) (Positive n) -> do
         let batches = chunks (1 + n `mod` 2000) secondChain
-            states = scanl (\(_, x) (b, more) -> processNextHeaders net b more x) (emptyResult, createState s) (flagged batches)
+            step (_, x) (b, more) = processNextHeaders net b more x
+            states = scanl step (emptyResult, createState s) (flagged batches)
             most = fromIntegral (length secondChain) `div` commitmentPeriod' + 1
         concatMap ((.powValidatedHeaders) . fst) states `shouldBe` []
         phase (snd (last states)) `shouldBe` Final
@@ -232,12 +248,14 @@ spec = do
       -- at height 300, matches; the rest have less work, and the next height
       -- with a bit, 900, comes before the work
       let a = generateHeaders net 400 genesisHash genesis.version genesis.timestamp (rootOf 2) 0x200fffff
-          tailB = generateHeaders net 600 (headerHash (a !! 299)) genesis.version (a !! 299).timestamp (rootOf 3) genesis.bits
+          fork = a !! 299
+          tailB = generateHeaders net 600 (headerHash fork) genesis.version fork.timestamp (rootOf 3) genesis.bits
           b = take 300 a <> tailB
           minWork = (genesisNode net).work + sum (map headerWork a)
           s0 =
             either (error . show) id $
-              newHeadersSync net testParams testSeed {offset = 300} (genesisNode net) genesis.timestamp [] minWork farFuture
+              newHeadersSync net testParams testSeed {offset = 300} (genesisNode net) genesis.timestamp [] minWork $
+                farFuture
           (_, s1) = processNextHeaders net a False s0
           (r, s2) = processNextHeaders net b True s1
       phase s1 `shouldBe` Redownload

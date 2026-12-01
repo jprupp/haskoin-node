@@ -433,7 +433,9 @@ validateAndStoreRedownloadedHeader net header s0
       let work = s0.redownloadChainWork + headerWork header
           processAll = s0.processAllRemainingHeaders || work >= s0.minimumRequiredWork
           s1 = s0 {redownloadChainWork = work, processAllRemainingHeaders = processAll}
-          checked = not processAll && (fromIntegral nextHeight :: Word64) `mod` s0.params.commitmentPeriod == s0.seed.offset
+          checked =
+            not processAll
+              && (fromIntegral nextHeight :: Word64) `mod` s0.params.commitmentPeriod == s0.seed.offset
       commitments' <-
         if checked
           then case popBit s1.commitments of
@@ -597,7 +599,8 @@ chunkWords = 128
 pushBit :: Bool -> BitQueue -> BitQueue
 pushBit b q
   | accBits' < 64 = q' {acc = acc', accBits = accBits'}
-  | q.pendingWords + 1 < chunkWords = q' {acc = 0, accBits = 0, pending = acc' : q.pending, pendingWords = q.pendingWords + 1}
+  | q.pendingWords + 1 < chunkWords =
+      q' {acc = 0, accBits = 0, pending = acc' : q.pending, pendingWords = q.pendingWords + 1}
   | otherwise =
       q'
         { acc = 0,

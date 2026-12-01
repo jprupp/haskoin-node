@@ -985,8 +985,7 @@ newTip ch h =
       forM_ (F.finalizationParams ch.config.net) $ \params -> do
         now <- getCurrentTime
         st <- readTVarIO ch.state
-        let delay = params.finalizationDelay
-            arrivals = F.prune params now st.arrivals
+        let arrivals = F.prune params now st.arrivals
             receivedAt c = do
               ts <- forM (F.runsAt c.height arrivals) $ \(t, to) ->
                 chainGetBlock ch (headerHash to.header) >>= \case
@@ -995,20 +994,22 @@ newTip ch h =
                     return [t | a == Just c]
                   Nothing -> return []
               return (listToMaybe (concat ts))
-            eligible c = maybe True (\t -> now >= delay `addUTCTime` t) <$> receivedAt c
-            walk Nothing = return Nothing
-            walk (Just c)
-              | Just c == st.finalized = return Nothing
+            -- the candidates down to the final block, or to the first one
+            -- without a time, which is old enough
+            gather Nothing acc = return (reverse acc)
+            gather (Just c) acc
+              | Just c == st.finalized = return (reverse ((c, Nothing) : acc))
               | otherwise =
-                  eligible c >>= \case
-                    True -> return (Just c)
-                    False -> chainGetBlock ch c.header.prev >>= walk
+                  receivedAt c >>= \case
+                    Nothing -> return (reverse ((c, Nothing) : acc))
+                    Just t -> chainGetBlock ch c.header.prev >>= \par -> gather par ((c, Just t) : acc)
         atomically . modifyTVar ch.state $ \s -> s {arrivals = arrivals}
-        candidate <-
-          if now < delay `addUTCTime` st.started || tip.height < params.maxReorgDepth
+        start <-
+          if tip.height < params.maxReorgDepth
             then return Nothing
-            else chainGetAncestor ch (tip.height - params.maxReorgDepth) tip >>= walk
-        forM_ candidate $ \c -> do
+            else chainGetAncestor ch (tip.height - params.maxReorgDepth) tip
+        candidates <- gather start []
+        forM_ (F.findBlockToFinalize params now st.started st.finalized candidates) $ \c -> do
           bad <- markedUnder ch st.marks c
           sameFork <- case st.finalized of
             Nothing -> return True
@@ -1016,13 +1017,12 @@ newTip ch h =
           already <- case st.finalized of
             Nothing -> return False
             Just f -> descends f c
-          if
-            | bad -> logWarn ch.config.logger "Not finalizing a block marked invalid"
-            | not sameFork -> logWarn ch.config.logger "Not finalizing a block off the chain of the final block"
-            | already -> return ()
-            | otherwise -> do
-                logDebug ch.config.logger ("Final block at height " <> cs (show c.height))
-                atomically . modifyTVar ch.state $ \s -> s {finalized = Just c}
+          case F.finalizeBlock c bad sameFork already of
+            F.Refused why -> logWarn ch.config.logger ("Not finalizing at height " <> cs (show c.height) <> ": " <> why)
+            F.AlreadyFinal -> return ()
+            F.Finalize c' -> do
+              logDebug ch.config.logger ("Final block at height " <> cs (show c'.height))
+              atomically . modifyTVar ch.state $ \s -> s {finalized = Just c'}
   where
     -- whether the first descends from the second, or is it
     descends a b
