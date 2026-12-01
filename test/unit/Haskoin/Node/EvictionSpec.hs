@@ -9,7 +9,9 @@
 -- and their order.
 module Haskoin.Node.EvictionSpec (spec) where
 
+import Data.List (isSubsequenceOf, sort, sortOn, zip4)
 import Data.Maybe (isJust, isNothing)
+import Data.Ord (Down (..))
 import Haskoin (AddressNetwork (..))
 import Haskoin.Node.Eviction
 import Test.Hspec
@@ -566,6 +568,7 @@ neverEvicted what f ids =
 
 spec :: Spec
 spec = do
+  invariants
   describe "peer_protection_test of Bitcoin Core" $
     mapM_
       (\(i, c) -> prop ("case " <> show i) (isProtected c))
@@ -665,13 +668,7 @@ spec = do
                 ]
   describe "the slots of -maxconnections" $ do
     it "splits the default as the nodes do" $
-      connectionLimits defaultMaxConnections
-        `shouldBe` ConnectionLimits
-          { outboundFullRelay = 8,
-            outboundBlockRelay = 2,
-            automaticOutbound = 11,
-            inboundSlots = 114
-          }
+      counts (connectionLimits defaultMaxConnections) `shouldBe` (8, 2, 11, 114)
     it "leaves no inbound slot at 11 connections or fewer" $
       map ((.inboundSlots) . connectionLimits) [-1, 0, 5, 8, 9, 10, 11, 12] `shouldBe` [0, 0, 0, 0, 0, 0, 0, 1]
     it "fills the outbound slots first" $
@@ -699,6 +696,98 @@ spec = do
       forAll (candidates 40) $ \cs ->
         admit 40 40 False False False cs
           === maybe DropFull AdmitEvicting (selectNodeToEvict CoreEviction cs)
+
+-- | The four counts of a split, in the order of their fields.
+counts :: ConnectionLimits -> (Int, Int, Int, Int)
+counts l = (l.outboundFullRelay, l.outboundBlockRelay, l.automaticOutbound, l.inboundSlots)
+
+-- | The invariants of "Haskoin.Node.Eviction" that @docs\/invariants.md@
+-- lists, one property each, over candidates of every kind.
+invariants :: Spec
+invariants = describe "invariants" $ do
+  prop "makes an Evictable of exactly the candidates that evictable allows" $ \(Mixed cs) ->
+    map (fmap evictableCandidate . toEvictable) cs
+      === [if evictable c then Just c else Nothing | c <- cs]
+  prop "chooses one of the candidates given, inbound and without noban" $ \(Mixed cs) ->
+    forAll (elements [CoreEviction, BchnEviction]) $ \rules ->
+      case evictableCandidate <$> selectCandidate rules cs of
+        Nothing -> property True
+        Just c -> property (c `elem` cs && c.inbound && not c.noBan)
+  prop "never chooses one of the four evictable peers of the highest network groups" $
+    forAll distinctMixed $ \cs ->
+      forAll (elements [CoreEviction, BchnEviction]) $ \rules ->
+        let top = take 4 (sortOn (Down . (.keyedNetGroup)) (filter evictable cs))
+         in notChosen rules top cs
+  prop "never chooses one of the eight evictable peers with the lowest ping" $
+    forAll distinctMixed $ \cs ->
+      forAll (elements [CoreEviction, BchnEviction]) $ \rules ->
+        notChosen rules (take 8 (sortOn (.minPing) (filter evictable cs))) cs
+  prop "never chooses one of the four evictable peers that last sent a transaction" $
+    forAll distinctMixed $ \cs ->
+      forAll (elements [CoreEviction, BchnEviction]) $ \rules ->
+        notChosen rules (take 4 (sortOn (Down . (.lastTxTime)) (filter evictable cs))) cs
+  prop "chooses a peer whenever 29 are evictable, on Bitcoin Core" $
+    forAll (choose (29, 120)) $ \n -> forAll (mixedWith n) $ isJust . selectNodeToEvict CoreEviction
+  prop "chooses a peer whenever 21 are evictable, on Bitcoin Cash Node" $
+    forAll (choose (21, 120)) $ \n -> forAll (mixedWith n) $ isJust . selectNodeToEvict BchnEviction
+  prop "protects half of the candidates by ratio, rounded down, and keeps only candidates given" $
+    \(Mixed cs) ->
+      let left = protectByRatio cs
+       in conjoin
+            [ length left === length cs - length cs `div` 2,
+              counterexample "not among those given" $
+                sort (map (.peer) left) `isSubsequenceOf` sort (map (.peer) cs)
+            ]
+  prop "splits the connections within their limits, the outbound slots first" $ \n ->
+    let l = connectionLimits n
+        (full, blocks, automatic, inbound) = counts l
+     in conjoin
+          [ counterexample "full relay" (full >= 0 && full <= maxOutboundFullRelay),
+            counterexample "block relay" (blocks >= 0 && blocks <= maxBlockRelayOnly),
+            automatic === full + blocks + maxFeeler,
+            counterexample "inbound" (inbound >= 0),
+            counterexample "over the total" (full + blocks + inbound <= max 0 n),
+            counterexample "inbound before outbound"
+              (inbound == 0 || (full, blocks) == (maxOutboundFullRelay, maxBlockRelayOnly))
+          ]
+  prop "admits beyond the slots only by evicting a candidate, and never a banned address" $
+    \(Mixed cs) (NonNegative slots') (NonNegative count) noban banned discouraged ->
+      forAll (elements [CoreEviction, BchnEviction]) $ \rules ->
+        case admitInbound rules slots' count noban banned discouraged cs of
+          Admit -> counterexample "admitted" (count < slots' && (noban || not banned))
+          AdmitEvicting k ->
+            counterexample "evicting" $
+              count >= slots' && (noban || not banned) && any (\c -> c.peer == k && evictable c) cs
+          DropBanned -> counterexample "banned" (banned && not noban)
+          DropDiscouraged -> counterexample "discouraged" (discouraged && not noban)
+          DropFull -> counterexample "full" (count >= slots')
+  where
+    notChosen rules protected cs =
+      counterexample (show (selectNodeToEvict rules cs)) $
+        maybe True (`notElem` map (.peer) protected) (selectNodeToEvict rules cs)
+
+-- | Candidates of every kind whose network groups, pings and times of the
+-- last transaction are all different, so that which of them a step
+-- protects does not depend on ties.
+distinctMixed :: Gen [Candidate Int]
+distinctMixed = do
+  Mixed cs <- arbitrary
+  let n = length cs
+  groups <- shuffle [0 .. fromIntegral n - 1]
+  pings <- shuffle [0 .. fromIntegral n - 1]
+  txs <- shuffle [0 .. fromIntegral n - 1]
+  return
+    [ c {keyedNetGroup = g, minPing = p, lastTxTime = t}
+    | (c, g, p, t) <- zip4 cs groups pings txs
+    ]
+
+-- | Candidates of every kind, of which so many are evictable.
+mixedWith :: Int -> Gen [Candidate Int]
+mixedWith n = do
+  Mixed others <- arbitrary
+  mine <- candidates n
+  let renamed = zipWith (\i c -> c {peer = i}) [n ..] (filter (not . evictable) others)
+  shuffle (mine <> renamed)
 
 -- | Candidates of every kind: outbound ones and ones with @noban@ too.
 newtype Mixed = Mixed [Candidate Int]
