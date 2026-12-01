@@ -105,13 +105,13 @@ memory behind it:
 
 ## What the node does not do yet
 
-- **The low-work sync runs only on the connections the node opens.** The
-  chain syncs headers from them by the rules of the reference node, with the
-  two passes of Bitcoin Core (`Haskoin.Node.Chain.HeadersSync`) on Bitcoin.
-  On a connection that a peer opened, the machine of haskoin-core decides,
-  and it keeps no commitments: it stores no header of a chain below the
-  anti-DoS work, so the peer cannot fill the disk, but neither can it sync a
-  long chain from that peer through two passes.
+- **The headers of the connections it opens are synced apart.** The chain
+  syncs them, one peer at a time, by the rules of the reference node, with
+  the two passes of Bitcoin Core (`Haskoin.Node.Chain.HeadersSync`) on
+  Bitcoin; the machine of such a connection is told nothing of them
+  (`forMachine`), so it cannot evict an outbound peer whose chain falls
+  behind. On a connection that a peer opened the machine syncs headers,
+  and the driver keeps the state of the low-work sync for it.
 - **No block download of its own.** The node fetches a block when the
   application asks a peer for it, or when a peer that connected announces
   one at the tip. There is no scheduler that downloads the chain from many

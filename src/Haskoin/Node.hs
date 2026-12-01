@@ -509,6 +509,7 @@ withNode cfg action =
                   locator = chainLocator chain,
                   checkHeaders = chainCheckHeaders chain,
                   commitHeaders = chainCommitHeaders chain,
+                  newLowWork = chainNewHeadersSync chain,
                   application = cfg.application,
                   -- the peer manager answers these two
                   ownNonce = const (return False),

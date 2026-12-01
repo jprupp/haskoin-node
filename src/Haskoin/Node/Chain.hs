@@ -99,6 +99,7 @@ module Haskoin.Node.Chain
     HeadersOutcome (..),
     chainCheckHeaders,
     chainCommitHeaders,
+    chainNewHeadersSync,
     chainLocator,
     chainGetBlock,
     chainGetBest,
@@ -156,7 +157,7 @@ import Haskoin.Node.Chain.Database
     tryHeaders,
   )
 import Haskoin.Node.Chain.Finalization qualified as F
-import Haskoin.Node.Chain.HeadersSync (SyncSeed (..), headersSyncParams, newHeadersSync)
+import Haskoin.Node.Chain.HeadersSync (HeadersSyncState, SyncSeed (..), headersSyncParams, newHeadersSync)
 import Haskoin.Node.Chain.Receive
 import Haskoin.Node.Chain.Sync
 import Haskoin.Node.Logger
@@ -423,9 +424,15 @@ processHeaders ch p hs = do
         LateDone r' acts' -> setReceiver ch p r' >> settle ch p (acts <> acts')
         LateLowWork r' acts' par -> do
           setReceiver ch p r'
-          lowWorkFrom par look.threshold pend r' >>= \case
-            Nothing -> settle ch p (acts <> acts' <> [Note "No low-work sync: the clock is behind the chain"])
-            Just (r'', acts'') -> setReceiver ch p r'' >> settle ch p (acts <> acts' <> acts'')
+          case headersSyncParams net of
+            Nothing -> settle ch p (acts <> acts' <> [Note "Ignoring low-work chain"])
+            Just _ ->
+              lowWorkFrom ch par look.threshold >>= \case
+                Nothing -> settle ch p (acts <> acts' <> [Note "No low-work sync: the clock is behind the chain"])
+                Just st -> do
+                  let (r'', acts'') = startLowWork net st pend.headers r'
+                  setReceiver ch p r''
+                  settle ch p (acts <> acts' <> acts'')
         LateProcess r' acts' pend' -> do
           setReceiver ch p r'
           acts'' <- store pend' r'
@@ -447,20 +454,6 @@ processHeaders ch p hs = do
               let onTo top = (== Just n) <$> chainGetAncestor ch n.height top
               (||) <$> onTo best <*> onTo st.active
       return Look {parent = par, lastOnBest = onBest, threshold = antiDoSThreshold net st.active}
-    -- @TryLowWorkHeadersSync@: a state from the header where the chain
-    -- starts, with fresh randomness
-    lowWorkFrom par threshold pend r = case headersSyncParams net of
-      Nothing -> return (Just (r, [Note "Ignoring low-work chain"]))
-      Just params -> do
-        seed <- SyncSeed <$> randomIO <*> randomIO <*> randomIO
-        start <- either (const par.header.timestamp) id <$> withDB ch (mtp par)
-        loc <- chainLocator ch par
-        nowMicros <- (\t -> floor (utcTimeToPOSIXSeconds t * 1000000) :: Int64) <$> getCurrentTime
-        case newHeadersSync net params seed par start loc threshold nowMicros of
-          Left e -> do
-            logError ch.config.logger ("Initial headers sync: " <> cs (show e))
-            return Nothing
-          Right st -> return (Just (startLowWork net st pend.headers r))
     -- validate and store, then what follows
     store pend r = do
       known <- case reverse pend.headers of
@@ -493,6 +486,33 @@ processHeaders ch p hs = do
     isAsk = \case
       Ask _ -> True
       _ -> False
+
+-- | @TryLowWorkHeadersSync@: a low-work sync (@HeadersSyncState@) of a
+-- chain that starts after this stored header, with fresh randomness and
+-- the anti-DoS threshold of now. 'Nothing' on a network without the
+-- low-work sync, and when the clock is behind the chain. The chain uses it
+-- for the peers it syncs from; "Haskoin.Node.Driver" for the peers that
+-- connected, whose machine keeps no commitments of its own.
+chainNewHeadersSync :: Chain -> BlockNode -> IO (Maybe HeadersSyncState)
+chainNewHeadersSync ch par = do
+  st <- readTVarIO ch.state
+  lowWorkFrom ch par (antiDoSThreshold ch.config.net st.active)
+
+lowWorkFrom :: Chain -> BlockNode -> Integer -> IO (Maybe HeadersSyncState)
+lowWorkFrom ch par threshold = case headersSyncParams net of
+  Nothing -> return Nothing
+  Just params -> do
+    seed <- SyncSeed <$> randomIO <*> randomIO <*> randomIO
+    start <- either (const par.header.timestamp) id <$> withDB ch (mtp par)
+    loc <- chainLocator ch par
+    nowMicros <- (\t -> floor (utcTimeToPOSIXSeconds t * 1000000) :: Int64) <$> getCurrentTime
+    case newHeadersSync net params seed par start loc threshold nowMicros of
+      Left e -> do
+        logError ch.config.logger ("Initial headers sync: " <> cs (show e))
+        return Nothing
+      Right st -> return (Just st)
+  where
+    net = ch.config.net
 
 -- | Do what a message of headers comes to, and end the turn of the syncing
 -- peer if nothing more is asked of it.
@@ -1018,7 +1038,8 @@ newTip ch h =
             Nothing -> return False
             Just f -> descends f c
           case F.finalizeBlock c bad sameFork already of
-            F.Refused why -> logWarn ch.config.logger ("Not finalizing at height " <> cs (show c.height) <> ": " <> why)
+            F.Refused why ->
+              logWarn ch.config.logger ("Not finalizing at height " <> cs (show c.height) <> ": " <> why)
             F.AlreadyFinal -> return ()
             F.Finalize c' -> do
               logDebug ch.config.logger ("Final block at height " <> cs (show c'.height))

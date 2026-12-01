@@ -120,6 +120,11 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **The low-work headers sync on connections that peers open.** The driver
+  keeps the state of the two passes of Bitcoin Core next to the machine,
+  which keeps none, so a peer that connected can give the node a chain below
+  the anti-DoS work (`chainNewHeadersSync`, a new field `newLowWork` of
+  `Backend`).
 - The regtest job of CI runs on Ubuntu 26.04, whose libsecp256k1 has the
   ElligatorSwift module that encrypted transport (BIP 324) needs; 24.04 ships
   0.2.0 without it.

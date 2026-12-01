@@ -58,6 +58,15 @@
 -- on to keep them: Bitcoin Core does not keep the headers of a chain that
 -- has not shown enough work.
 --
+-- = The low-work sync of Bitcoin Core
+--
+-- The machine of Bitcoin Core starts the low-work headers sync but keeps
+-- none of its state, so the driver keeps it next to the machine
+-- (@lowWorkStep@), with the same functions that the chain uses for the
+-- peers it syncs from. A peer that connected can so give the node a chain
+-- below the anti-DoS work, through the two passes, as it can to Bitcoin
+-- Core.
+--
 -- = Where the machines are worked around
 --
 -- Each of these is marked @SHIM@ in the code, and is to go when haskoin-core
@@ -126,10 +135,21 @@ import Data.Word (Word64)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Network.Protocol.BitcoinCashNode.State qualified as BS
+import Haskoin.Network.Protocol.BitcoinCore.Constants (locatorVersion)
 import Haskoin.Network.Protocol.BitcoinCore.State qualified as CS
 import Haskoin.Node.Application
 import Haskoin.Node.Block (decodeBlock)
 import Haskoin.Node.Chain.Database (HeadersCheck (..), HeadersOutcome (..))
+import Haskoin.Node.Chain.HeadersSync (HeadersSyncState)
+import Haskoin.Node.Chain.Receive
+  ( Action (..),
+    Early (..),
+    Pending (..),
+    Receiver (..),
+    newReceiver,
+    receiveEarly,
+    startLowWork,
+  )
 
 -- | What a connection asks of the rest of the node: its headers, its
 -- application and what is known of the other connections.
@@ -147,6 +167,9 @@ data Backend = Backend
     checkHeaders :: [BlockHeader] -> IO HeadersCheck,
     -- | 'Haskoin.Node.Chain.chainCommitHeaders'
     commitHeaders :: HeadersCheck -> IO (),
+    -- | 'Haskoin.Node.Chain.chainNewHeadersSync': a low-work sync of a
+    -- chain that starts after this header
+    newLowWork :: BlockNode -> IO (Maybe HeadersSyncState),
     -- | the application, for the node of the network
     application :: !ApplicationFor,
     -- | whether a nonce is that of a version that this node sent on a
@@ -192,9 +215,11 @@ data Role
   deriving stock (Eq, Show)
 
 -- | One connection of this node: the rules of the reference node of the
--- network, the application for that node, and the state of the machine.
+-- network, the application for that node, the state of the machine, and
+-- the low-work headers sync that runs with the peer, if one does (see
+-- @lowWorkStep@).
 data Session where
-  Session :: !(P.Machine n) -> !(Application n) -> !(P.Connection n) -> Session
+  Session :: !(P.Machine n) -> !(Application n) -> !(P.Connection n) -> !(Maybe HeadersSyncState) -> Session
 
 -- | Something for a session to take.
 data In
@@ -297,7 +322,7 @@ openSession b role addrNet local opened seed = case P.machine b.net of
   P.SomeMachine m0 ->
     let m = ours m0
         app = case b.application of ApplicationFor f -> f m
-     in Session m app (seamed role (honest app (P.start m (setup m))))
+     in Session m app (seamed role (honest app (P.start m (setup m)))) Nothing
   where
     setup :: P.Machine n -> P.Setup n
     setup _ =
@@ -332,14 +357,14 @@ honest app = \case
     serving = nodeNetwork .|. nodeNetworkLimited .|. nodeWitness .|. nodeBloom .|. nodeCompactFilters .|. nodeP2PV2
     fixed w = (w .&. complement serving) .|. servedServices app
 
--- | SEAM: on a connection that this node opened, the headers are still
--- synced by "Haskoin.Node.Chain", which asks one peer at a time and is told
--- of every @headers@ and block @inv@ ('forMachine'). The machine is
--- therefore started as if its own sync with the peer had begun, so that it
--- asks for no headers, and with the peer protected from the eviction of
--- outbound peers whose chain falls behind, which it could not judge without
--- the headers. Both go when the header sync of the reference nodes is in
--- place.
+-- | SEAM: on a connection that this node opened, the headers are synced by
+-- "Haskoin.Node.Chain", by the rules of the reference node
+-- ("Haskoin.Node.Chain.Receive", with the low-work sync of Bitcoin Core),
+-- one peer at a time, and it is told of every @headers@ and block @inv@
+-- ('forMachine'). The machine is therefore started as if its own sync with
+-- the peer had begun, so that it asks for no headers, and with the peer
+-- protected from the eviction of outbound peers whose chain falls behind,
+-- which it could not judge without the headers.
 seamed :: Role -> P.Connection n -> P.Connection n
 seamed RoleInbound c = c
 seamed _ c = case c of
@@ -352,8 +377,9 @@ seamed _ c = case c of
 
 -- | SEAM: what the machine of a connection is given of a message. On a
 -- connection that this node opened, @headers@ and the blocks of an @inv@
--- are for "Haskoin.Node.Chain" alone (see @seamed@); everything else, and
--- everything on a connection that a peer opened, is for the machine.
+-- are for the header sync of "Haskoin.Node.Chain" alone (see @seamed@);
+-- everything else, and everything on a connection that a peer opened, is
+-- for the machine.
 forMachine :: Role -> Message -> Maybe Message
 forMachine RoleInbound m = Just m
 forMachine _ m = case m of
@@ -365,7 +391,7 @@ forMachine _ m = case m of
 
 -- | The nonce of the version that the session sends.
 sessionNonce :: Session -> Word64
-sessionNonce (Session _ _ c) = case c of
+sessionNonce (Session _ _ c _) = case c of
   P.CoreConnection _ s -> s.localNonce
   P.BchnConnection _ s -> s.localNonce
 
@@ -768,12 +794,132 @@ keptHeaders m effects = case m of
 -- | Take one input: gather, step, and say what to do. The number is that of
 -- the connection among those that share the backend.
 advance :: Backend -> Int -> Session -> In -> IO (Session, Step)
-advance b key (Session m app c) = advanceOn b key m app c
+advance b key (Session m app c lw) input = case (c, input) of
+  (P.CoreConnection _ _, InMessage (MHeaders (Headers hs)))
+    | not (null hs),
+      length hs <= maxHeaders ->
+        lowWorkStep b key m app c lw input (map fst hs)
+  _ -> do
+    (c', st) <- stepOn b key m app c input
+    return (Session m app c' lw, st)
 
--- | 'advance', with the node of the session named.
-advanceOn ::
-  forall n. Backend -> Int -> P.Machine n -> Application n -> P.Connection n -> In -> IO (Session, Step)
-advanceOn b key m app c input0 = do
+-- | The low-work headers sync of Bitcoin Core (@HeadersSyncState@) on a
+-- connection that the machine runs. The machine of haskoin-core starts the
+-- sync, but keeps no commitments: it would treat the headers of the second
+-- pass as low-work again, and asks for the wrong headers when the first
+-- pass ends. So the driver keeps the state of "Haskoin.Node.Chain.HeadersSync"
+-- next to the machine, as the chain does for the peers that it syncs from
+-- ("Haskoin.Node.Chain.Receive"):
+--
+-- * When a step of the machine starts its sync (its @lowWorkSync@ is set by
+--   a full message), the driver starts its own from the same header, feeds
+--   it the message, and sends the @getheaders@ that it asks for in place of
+--   that of the machine.
+-- * While a sync runs, a message of headers goes to it and not to the
+--   machine, unless it is one that the machine punishes before it looks at a
+--   sync (a broken sequence, a bad proof of work) or one that ends the
+--   sync. The headers that the second pass releases are given to the
+--   machine as a message of their own, with the work taken as validated
+--   (@already_validated_work@): for that step only the peer holds
+--   'P.PermNoBan', which is how the machine is told.
+lowWorkStep ::
+  forall n.
+  Backend ->
+  Int ->
+  P.Machine n ->
+  Application n ->
+  P.Connection n ->
+  Maybe HeadersSyncState ->
+  In ->
+  [BlockHeader] ->
+  IO (Session, Step)
+lowWorkStep b key m app c lw input hs = case lw of
+  Just st
+    | all (isValidPOW b.net) hs && continuous ->
+        case receiveEarly b.net hs newReceiver {lowWork = Just st} of
+          EarlyDone r acts -> return (Session m app c r.lowWork, quiet acts)
+          EarlyGo r acts pend
+            | pend.validated -> do
+                (c', step) <- release c (chunks pend.headers)
+                return (Session m app c' r.lowWork, ours acts step)
+            | otherwise -> fresh
+  _ -> fresh
+  where
+    continuous = and (zipWith (\x y -> y.prev == headerHash x) hs (drop 1 hs))
+    full = length hs == maxHeaders
+    fresh = do
+      (c', step) <- stepOn b key m app c input
+      case (lowWorkOf c, lowWorkOf c') of
+        (Nothing, Just start) | full ->
+          b.header start >>= \case
+            Nothing -> return (Session m app c' Nothing, step)
+            Just par ->
+              b.newLowWork par >>= \case
+                Nothing -> return (Session m app c' Nothing, step)
+                Just st -> do
+                  let (r, acts) = startLowWork b.net st hs newReceiver
+                  return (Session m app c' r.lowWork, ours acts step)
+        _ -> return (Session m app c' Nothing, step)
+    lowWorkOf :: P.Connection n -> Maybe BlockHash
+    lowWorkOf = \case
+      P.CoreConnection _ s -> s.blocks.lowWorkSync
+      P.BchnConnection _ _ -> Nothing
+    -- The released headers, in messages of at most 2000, as the machine
+    -- takes them: the second pass may give back more at once.
+    chunks xs = case splitAt maxHeaders xs of
+      ([], _) -> []
+      (piece, rest) -> piece : chunks rest
+    release :: P.Connection n -> [[BlockHeader]] -> IO (P.Connection n, Step)
+    release c0 = \case
+      [] -> return (c0, quiet [])
+      piece : rest -> do
+        let released = InMessage (MHeaders (Headers [(h, VarInt 0) | h <- piece]))
+        (c1, step) <- stepOn b key m app (granted c0) released
+        let c2 = restored c1
+        if step.done
+          then return (c2, step)
+          else do
+            (c3, step') <- release c2 rest
+            return
+              ( c3,
+                Step
+                  { out = step.out <> step'.out,
+                    reports = step.reports <> step'.reports,
+                    more = step.more <> step'.more,
+                    done = step'.done,
+                    notes = step.notes <> step'.notes
+                  }
+              )
+    granted :: P.Connection n -> P.Connection n
+    granted = \case
+      P.CoreConnection o s -> P.CoreConnection o s {CS.permissions = Set.insert P.PermNoBan s.permissions}
+      other -> other
+    -- the permissions of the peer as they were before that step
+    restored :: P.Connection n -> P.Connection n
+    restored = \case
+      P.CoreConnection o s | P.CoreConnection _ s0 <- c -> P.CoreConnection o s {CS.permissions = s0.permissions}
+      other -> other
+    asks acts = [OutMessage (MGetHeaders (GetHeaders locatorVersion loc noStop)) | Ask loc <- acts]
+    noStop = "0000000000000000000000000000000000000000000000000000000000000000"
+    notesOf acts = [why | Note why <- acts]
+    quiet acts =
+      Step {out = asks acts, reports = [], more = [], done = False, notes = notesOf acts}
+    -- the step of the machine, with the getheaders of the sync in place of
+    -- its own
+    ours acts step =
+      step
+        { out = filter (not . isGetHeaders) step.out <> asks acts,
+          notes = step.notes <> notesOf acts
+        }
+    isGetHeaders = \case
+      OutMessage (MGetHeaders _) -> True
+      _ -> False
+
+-- | One step of the machine on its connection, with the node of the
+-- session named.
+stepOn ::
+  forall n. Backend -> Int -> P.Machine n -> Application n -> P.Connection n -> In -> IO (P.Connection n, Step)
+stepOn b key m app c input0 = do
   let v0 = view c
       -- SHIM: one block of a getdata for each step (see the module header)
       (input, rest) = case input0 of
@@ -859,7 +1005,7 @@ advanceOn b key m app c input0 = do
     Shared v _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
   wantedNow <- requests a input effects
   let notes = [e.because.reason | e <- effects, P.Ignore <- [e.action]]
-  return (Session m app c', Step {out = outgoing, reports, more = wantedNow <> rest, done = v1.closing, notes})
+  return (c', Step {out = outgoing, reports, more = wantedNow <> rest, done = v1.closing, notes})
   where
     plain (c', effects) = return (c', effects, [])
     -- The transactions of an inv to ask the peer for. The machine of

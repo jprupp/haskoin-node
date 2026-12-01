@@ -701,6 +701,22 @@ headerSyncTests impl = do
           BitcoinCore -> 4
           BitcoinCashNode -> 2
 
+  -- The machine of a connection that a peer opened starts the low-work
+  -- sync; the driver keeps its commitments and asks for the second pass
+  -- (Haskoin.Node.Driver.lowWorkStep).
+  when (impl == BitcoinCore) $
+    it "syncs a chain above the minimum work from a node that connected, downloading it twice" $
+      withMinedNode impl 2500 $ \c -> do
+        listener <- inboundListener c 0
+        let listening cfg = cfg {NC.listen = [listener], NC.maxInbound = 8}
+        withTestNode net [] withConnection (listening . setTimeout 600) $ \t -> counting t $ \n -> do
+          void $ cli c 0 ["addnode", inboundAddress 0, "onetry"]
+          bn <- waitTipOf c 0 t
+          bn.height `shouldBe` 2500
+          threadDelay 500000
+          readTVarIO n `shouldReturn` 4
+          misbehaviourLogged c 0 `shouldReturn` False
+
   it "does not store the chain of a peer below the minimum work while it syncs from an honest node" $
     withMinedNode impl 2500 $ \c -> do
       real <- hostAddress c 0
