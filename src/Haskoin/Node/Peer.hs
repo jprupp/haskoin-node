@@ -139,7 +139,7 @@ import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Block
 import Haskoin.Node.Driver
 import Haskoin.Node.Logger
-import Haskoin.Node.Loop (loopForever)
+import Haskoin.Node.Loop (labelled, loopForever)
 import Haskoin.Node.Peer.Lock
 import Haskoin.Node.Peer.Remote
 import Haskoin.Node.Peer.Request
@@ -403,6 +403,7 @@ peer ::
   Inbox PeerMessage ->
   IO ()
 peer cfg@PeerConfig {label, net, pub, logger} p inbox =
+  labelled ("peer " <> cs label) $
   race_ (cfg.connect (maybe peer_session (drivenSession cfg p inbox) cfg.drive)) closed
     `finally` atomically (writeTVar p.closing True)
   where
@@ -422,7 +423,7 @@ peer cfg@PeerConfig {label, net, pub, logger} p inbox =
                 .| inPeerConduit cfg
                 .| mapM_C send_msg
           snk = outPeerConduit net .| ons
-      withAsync src $ \as -> do
+      withAsync (labelled ("reader " <> cs label) src) $ \as -> do
         link as
         runConduit (go .| snk)
     -- Wait until the node has room for another message from this peer.
@@ -578,7 +579,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
         throwIO e
   clock0 <- registerDelay tickMicros
   d.report p (Opened (sessionNonce session))
-  withAsync reader $ \as -> do
+  withAsync (labelled ("reader " <> cs label) reader) $ \as -> do
     link as
     runConduit (loop session clock0 .| ad.outboundConduit)
       `finally` closeSession d.backend d.key

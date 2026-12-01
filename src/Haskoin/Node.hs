@@ -181,7 +181,7 @@ import Haskoin.Node.Block
 import Haskoin.Node.Chain
 import Haskoin.Node.Chain.Database (Blob (..), ChainDB (..), loadBans, loadBlob, saveBans, saveBlob)
 import Haskoin.Node.Logger
-import Haskoin.Node.Loop (loopForever)
+import Haskoin.Node.Loop (labelled, loopForever)
 import Haskoin.Node.Peer
 import Haskoin.Node.Peer.Remote
   ( Grants (..),
@@ -468,8 +468,8 @@ withNode cfg action =
             applicationTip >>= chainNewTip chain
             shared <- newShared
             withPeerMgr (peerMgrConfig chain shared peerPub) $ \peerMgr ->
-              withAsync (chainEvents peerMgr chainSub cfg.pub) $ \a1 ->
-                withAsync (peerEvents chain peerMgr peerSub cfg.pub) $ \a2 -> do
+              withAsync (labelled "chain events" (chainEvents peerMgr chainSub cfg.pub)) $ \a1 ->
+                withAsync (labelled "router" (peerEvents chain peerMgr peerSub cfg.pub)) $ \a2 -> do
                   link a1
                   link a2
                   action Node {peerMgr = peerMgr, chain = chain}

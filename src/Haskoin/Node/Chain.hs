@@ -161,7 +161,7 @@ import Haskoin.Node.Chain.HeadersSync (HeadersSyncState, SyncSeed (..), headersS
 import Haskoin.Node.Chain.Receive
 import Haskoin.Node.Chain.Sync
 import Haskoin.Node.Logger
-import Haskoin.Node.Loop (loopForever)
+import Haskoin.Node.Loop (labelled, loopForever)
 import Haskoin.Node.Peer
 import Haskoin.Node.PeerMgr (myVersion)
 import NQE
@@ -322,7 +322,7 @@ withChain cfg action = do
         }
   owner <- newOwner "Chain"
   let ch = Chain {config = cfg, mailbox = mailbox, state = st, owner = owner}
-  withAsync (withClock cfg.timeout mailbox (run ch inbox)) $ \a ->
+  withAsync (labelled "chain" (withClock cfg.timeout mailbox (run ch inbox))) $ \a ->
     link a >> action ch
   where
     run ch inbox = do

@@ -179,7 +179,7 @@ import Haskoin.Network.AddrMan.Address qualified as AA
 import Haskoin.Network.AddrMan.Outbound qualified as AO
 import Haskoin.Node.Driver (setFetching)
 import Haskoin.Node.Logger
-import Haskoin.Node.Loop (loopForever)
+import Haskoin.Node.Loop (labelled, loopForever)
 import Haskoin.Node.Peer
 import Haskoin.Node.Peer.Remote (Grants, newRemoteOf)
 import Haskoin.Node.PeerMgr.AddrMan
@@ -495,7 +495,7 @@ withPeerMgr cfg action = do
               banned = banned,
               v1Only = v1Only
             }
-    withAsync (peerManager mgr inbox) $ \a ->
+    withAsync (labelled "peer manager" (peerManager mgr inbox)) $ \a ->
       withConnectLoop mgr (withListeners mgr (link a >> action mgr)) `finally` saveBook mgr
 
 -- | Run the listeners of the configuration in the background. Each hands

@@ -118,6 +118,7 @@ import Haskoin.Node.Application
 import Haskoin.Node.Chain
 import Haskoin.Node.Download.Machine
 import Haskoin.Node.Logger
+import Haskoin.Node.Loop (labelled)
 import Haskoin.Node.Peer
 import Haskoin.Node.PeerMgr (OnlinePeer (..), getOnlinePeer, myVersion, peerMgrEvents, peerMgrSetFetching)
 import NQE (Publisher, receiveSTM, withSubscription)
@@ -247,11 +248,11 @@ withDownloader cfg action = case P.machine cfg.net of
     let fetching on = peerMgrSetFetching cfg.node.peerMgr on
     withSubscription (peerMgrEvents cfg.node.peerMgr) $ \peerSub ->
       withSubscription cfg.events $ \sub -> bracket_ (fetching True) (fetching False) $
-        withAsync (pool n (receiver peerSub parked cmds)) $ \w0 ->
-          withAsync (chainEvents sub cmds) $ \w1 ->
-            withAsync (pool n (storeWorker storeQ parked stats cmds)) $ \w2 ->
-              withAsync (validateWorker app validateQ parked stats cmds) $ \w3 ->
-                withAsync (runLoop cfg app cmds stats storeQ validateQ parked) $ \t -> do
+        withAsync (pool n (labelled "download receiver" (receiver peerSub parked cmds))) $ \w0 ->
+          withAsync (labelled "download chain events" (chainEvents sub cmds)) $ \w1 ->
+            withAsync (pool n (labelled "download store" (storeWorker storeQ parked stats cmds))) $ \w2 ->
+              withAsync (labelled "download validate" (validateWorker app validateQ parked stats cmds)) $ \w3 ->
+                withAsync (labelled "download machine" (runLoop cfg app cmds stats storeQ validateQ parked)) $ \t -> do
                   mapM_ link [w0, w1, w2, w3, t]
                   action dl
   where

@@ -10,7 +10,10 @@
 --
 -- This version sequences with @>>=@ only, which is a tail call in all these
 -- stacks, so it never accumulates.
-module Haskoin.Node.Loop (loopForever) where
+module Haskoin.Node.Loop (loopForever, labelled) where
+
+import Control.Concurrent (myThreadId)
+import GHC.Conc (labelThread)
 
 -- | Run an action over and over, forever, discarding its results. Only
 -- exceptions stop the loop.
@@ -19,3 +22,10 @@ loopForever action = go
   where
     go = action >>= \_ -> go
 {-# INLINE loopForever #-}
+
+-- | Run an action in a thread named so, for the eventlog of the runtime
+-- (@+RTS -l@) and the tools that read it: which thread of the node took the
+-- time is then a name, not a number. It costs one call when the thread
+-- starts.
+labelled :: String -> IO a -> IO a
+labelled name action = myThreadId >>= (`labelThread` name) >> action
