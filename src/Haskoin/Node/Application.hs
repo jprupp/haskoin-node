@@ -138,9 +138,11 @@ data Application (n :: P.Node) = Application
 newtype ApplicationFor = ApplicationFor (forall (n :: P.Node). P.Machine n -> Application n)
 
 -- | An application with nothing to serve and nothing to check: its chain is
--- the genesis block, it is for ever catching up, its mempool is empty, it
--- takes every block as good and looks at none, and it has seen no
--- transaction. With it the node follows the headers, and fetches blocks and
+-- the genesis block, its mempool is empty, it takes every block as good and
+-- looks at none, and it says it has every transaction, so that the node
+-- asks its peers for none. It does not say it is catching up: a node that
+-- does tells its peers to announce no transaction, and the program that
+-- uses this application wants their announcements, to fetch what it likes. With it the node follows the headers, and fetches blocks and
 -- transactions only when the program asks a peer for them
 -- ('Haskoin.Node.Peer.getBlocks'), as it did before it could serve.
 nullApplication :: Network -> Application n
@@ -148,13 +150,13 @@ nullApplication net =
   Application
     { serves = 0,
       tip = return (headerHash net.genesisHeader),
-      initialBlockDownload = return True,
+      initialBlockDownload = return False,
       blockStatus = \h -> return (if h == headerHash net.genesisHeader then P.HaveData else P.HeaderOnly),
       blockBytes = const (return Nothing),
       acceptBlock = const (return P.BlockAccepted),
       acceptTx = const (return P.TxAlreadyKnown),
       transaction = const (return Nothing),
-      knownTx = const (return False),
+      knownTx = const (return True),
       mempool = return [],
       feeRate = const (return Nothing),
       minFeeRate = return 1000,

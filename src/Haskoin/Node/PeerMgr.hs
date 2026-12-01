@@ -481,8 +481,11 @@ dispatch mgr = \case
     -- The machine of a driven connection has the timers of the reference
     -- node and pings by itself: the clock of the peer manager only sees
     -- to it that a connection that was told to close does.
+    -- On a connection that a peer opened, the timers are those of the
+    -- machine alone. On one that this node opened, 'timeout' still rules:
+    -- the clock asks the machine for a ping and drops a peer that is late.
     leaving <- maybe False (isLeaving . (.state)) <$> getOnlinePeer mgr p
-    when (not p.driven || leaving) $ peerInput mgr p (Tick now nonce)
+    when (p.chained || leaving) $ peerInput mgr p (Tick now nonce)
   PeerPing p n -> MPong (Pong n) `sendMessage` p
   PeerAddrs p nas -> relayedAddresses mgr p nas
   ManagerBest h -> atomically $ writeTVar mgr.best h
@@ -524,7 +527,9 @@ peerInput mgr p input = do
         logDebug mgr.config.logger ("Connected to peer " <> p.label)
         publish (PeerConnected p) mgr.config.pub
         logConnectedPeers mgr
-      SendPing n -> unless p.driven $ MPing (Ping n) `sendMessage` p
+      SendPing n
+        | p.driven -> Tell PingRequested `send` p.mailbox
+        | otherwise -> MPing (Ping n) `sendMessage` p
       Disconnect r -> do
         logWarn
           mgr.config.logger
@@ -725,8 +730,10 @@ connectPeer mgr sa = do
         let configured = source == Just Configured
             granted = if configured then mgr.config.permissions else mempty
         (p, nonce) <- launchPeer mgr sa False configured granted (mgr.config.connect sa)
-        ver <- ourVersion mgr sa nonce
-        MVersion ver `sendMessage` p
+        -- a protocol machine sends its version by itself
+        unless p.driven $ do
+          ver <- ourVersion mgr sa nonce
+          MVersion ver `sendMessage` p
   where
     giveBack why = do
       logDebug
@@ -769,21 +776,19 @@ launchPeer mgr sa inbound configured granted conn = do
             remote = model,
             drive = Nothing
           }
-  -- The protocol machine runs the connections that peers open. Those that
-  -- the node opens are still run by the peer manager and the chain.
+  -- The protocol machine runs every connection, when there is a backend
+  -- for it.
   key <- atomically (stateTVar mgr.counter (\n -> (n, n + 1)))
   let driven b =
         Drive
           { backend = b {ownNonce = isOwnNonce mgr, addresses = addressesToGive mgr},
             key = key,
-            role = RoleInbound,
+            role = if inbound then RoleInbound else if configured then RoleManual else RoleOutbound,
             peerNetwork = addrNet,
             peerIsLocal = local,
             report = \q r -> PeerReport q r `send` mgr.mailbox
           }
-      pc
-        | inbound = pc0 {drive = driven <$> mgr.config.backend}
-        | otherwise = pc0
+      pc = pc0 {drive = driven <$> mgr.config.backend}
   (inbox, mailbox) <- newMailbox
   p <- newPeer pc mailbox
   a <- mgr.supervisor `addChild` withHousekeeping mgr p (peer pc p inbox)
@@ -824,9 +829,21 @@ peerReport mgr p r = do
   now <- getCurrentTime
   host <- (>>= hostKey . (.address)) <$> getOnlinePeer mgr p
   case r of
-    SawVersion v -> peerInput mgr p (GotHandshake now (GotVersion v))
+    Opened n -> touch (withNonce n)
+    SawVersion v
+      -- of a peer that this node chose, the services that it always asked
+      | p.chained -> do
+          nonces <- map (.nonce) <$> readTVarIO mgr.peers
+          peerInput mgr p $
+            either (Refused now) (GotHandshake now . GotVersion) (checkVersion mgr.config.net nonces v)
+      | otherwise -> peerInput mgr p (GotHandshake now (GotVersion v))
     Handshaken -> peerInput mgr p (GotHandshake now GotVerAck)
-    Pinged rtt -> peerInput mgr p (Measured (fromIntegral rtt / 1000000))
+    Pinged rtt -> do
+      -- the answer to the ping that the clock asked for, if it waits for one
+      waiting <- (>>= pendingPing . (.state)) <$> getOnlinePeer mgr p
+      peerInput mgr p $ case waiting of
+        Just (_, n) -> GotPong now n
+        Nothing -> Measured (fromIntegral rtt / 1000000)
     SentBlock -> touch (\o -> o {lastBlock = Just now})
     SentTx -> touch (\o -> o {lastTx = Just now})
     Scored n c ->
@@ -841,6 +858,18 @@ peerReport mgr p r = do
     Closing why c -> peerInput mgr p (Closed now why c.reason)
   where
     touch f = atomically . modifyTVar' mgr.peers $ map (\o -> if o.mailbox == p then f o else o)
+    withNonce n o =
+      OnlinePeer
+        { address = o.address,
+          state = o.state,
+          async = o.async,
+          mailbox = o.mailbox,
+          nonce = n,
+          configured = o.configured,
+          inbound = o.inbound,
+          lastBlock = o.lastBlock,
+          lastTx = o.lastTx
+        }
 
 -- | Decide on a connection that a listener accepted, as the reference node
 -- of the network does ('admitInbound'): keep it while there is a free

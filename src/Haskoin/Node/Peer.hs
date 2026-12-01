@@ -262,7 +262,11 @@ data Peer = Peer
     -- | whether the protocol machine of this node runs the connection: the
     -- handshake, the pings and the headers of such a peer are not for the
     -- peer manager and the chain to handle
-    driven :: !Bool
+    driven :: !Bool,
+    -- | whether "Haskoin.Node.Chain" syncs headers with the peer: on every
+    -- connection but those whose protocol machine does it, which today are
+    -- the ones that peers open
+    chained :: !Bool
   }
 
 instance Eq Peer where
@@ -313,7 +317,8 @@ newPeer cfg mbox = do
         closing = closing,
         requestLock = requestLock,
         owed = owed,
-        driven = isJust cfg.drive
+        driven = isJust cfg.drive,
+        chained = maybe True ((/= RoleInbound) . (.role)) cfg.drive
       }
 
 -- | What the node knows that a judgement of a message needs: the time, its
@@ -528,7 +533,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
             loop s clock
           FromNode (Tell n) -> feed s [InNotice n] >>= mapM_ (`loop` clock)
           FromPeer (Good m) -> do
-            s' <- feed s [InMessage m]
+            s' <- feed s (maybe [] (pure . InMessage) (forMachine d.role m))
             liftIO (announce m)
             mapM_ (`loop` clock) s'
           FromPeer (Bad e fatal) -> do
@@ -569,6 +574,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
         logWarn logger (label <> ": " <> cs (show e))
         throwIO e
   clock0 <- registerDelay tickMicros
+  d.report p (Opened (sessionNonce session))
   withAsync reader $ \as -> do
     link as
     runConduit (loop session clock0 .| ad.outboundConduit)
@@ -583,10 +589,10 @@ framePayload net cmd payload =
 
 -- | Frame the bytes of a peer for a protocol machine. Where 'inPeerConduit'
 -- ends the connection on anything that is no message, this one hands the
--- machine what it can judge: a payload with a wrong checksum or one that
--- does not parse, after which the stream goes on, and a wrong magic or a
--- payload over the limit, after which it cannot: those carry the exception
--- that ends the connection once the machine has seen them. A block whose
+-- machine what it can judge: a payload with a wrong checksum, after which
+-- the stream goes on, and a payload that does not parse, a wrong magic or a
+-- payload over the limit, which carry the exception that ends the
+-- connection once the machine has seen them. A block whose
 -- transactions are not those of its header still ends the connection here.
 frameConduit :: PeerConfig -> ConduitT ByteString Framed IO ()
 frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
@@ -603,7 +609,15 @@ frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
         if checkSum32 payload /= chk
           then yield (Bad (P.BadChecksum name) Nothing)
           else case runGet (getMessage net) (hdr <> payload) of
-            Left _ -> yield (Bad (P.BadPayload name payload) Nothing)
+            -- A payload that does not parse ends the connection, as it
+            -- always did here, once the machine has seen it. The reference
+            -- nodes only drop such a message, but they read some payloads
+            -- that this parser refuses and then punish the peer, as for a
+            -- list over its limit; closing is the safe side of both. A
+            -- @sendcmpct@ is the one that the machines read from its bytes.
+            Left e ->
+              yield . Bad (P.BadPayload name payload) $
+                if cmd == MCSendCmpct then Nothing else Just (InvalidPayload cmd (takeWhile (/= '\n') e))
             Right m -> do
               case m of
                 MBlock b -> do

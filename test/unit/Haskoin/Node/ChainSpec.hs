@@ -67,7 +67,8 @@ newFakePeer ct label = do
               closing,
               requestLock,
               owed,
-              driven = False
+              driven = False,
+              chained = True
             },
         inbox
       }

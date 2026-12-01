@@ -47,13 +47,13 @@ With a `Listener` in `listen`, other nodes can connect to the node.
 
 ### It serves the peers that connect
 
-A peer that connects is not handled by code written for this package. It is
+A peer is not handled by code written for this package. It is
 handled by the protocol machine of haskoin-core for the reference node of the
 network: a translation of that node's source into a pure function, which
 says, for each message, tick of the clock and piece of news, what the node
 sends and what it does to the peer. haskoin-node used these machines only to
 guess what the node at the other end would do. Now it runs one as itself, on
-every connection that a peer opens (`Haskoin.Node.Driver`). So the node
+every connection (`Haskoin.Node.Driver`). So the node
 sends what Bitcoin Core or Bitcoin Cash Node would send, when it would:
 
 - **The handshake**: `version`, then on Bitcoin `wtxidrelay` and
@@ -101,11 +101,11 @@ memory behind it:
 
 ## What the node does not do yet
 
-- **The connections it opens are not run by the machine.** Only the
-  connections that peers open are. On the others the node does as before:
-  its own handshake and pings, headers from one peer at a time, and blocks
-  when the application asks. It announces nothing to the peers it connected
-  to, and does not serve them.
+- **Headers are not synced as the reference nodes sync them.** On the
+  connections that the node opens, the headers are still asked for by the
+  node's own code, from one peer at a time; the machine of those
+  connections is told nothing of them, so it cannot tell which blocks such a
+  peer has, and announces to it blocks that it may have.
 - **Low-work header chains are not defended against as Bitcoin Core does.**
   The machine asks for the headers again when a chain shows too little work,
   but the two passes of Bitcoin Core (`headerssync.cpp`) are not ported, and

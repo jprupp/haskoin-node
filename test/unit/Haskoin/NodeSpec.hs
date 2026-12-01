@@ -31,7 +31,7 @@ import Database.RocksDB qualified as R
 import Haskoin
 import Haskoin.Node
 import Haskoin.Node.Address (peerHostAddress)
-import Haskoin.Node.Test (eventually)
+import Haskoin.Node.Test (eventually, expectNothingWithin)
 import NQE
 import Network.Socket (PortNumber, SockAddr (..), tupleToHostAddress, tupleToHostAddress6)
 import System.IO.Temp (withSystemTempDirectory)
@@ -217,14 +217,16 @@ spec = do
         $ \TestNode {..} -> do
           p <- waitForPeer nodeEvents
           waitForDisconnect nodeEvents p
-    it "disconnects a peer that sends a second verack"
+    it "keeps a peer that sends a second verack, as Bitcoin Core does"
       $ withTestNodeOpts
         (defOpts allBlocks) {react = reactWhenOnline [Right MVerAck]}
         net
         "duplicate-verack"
       $ \TestNode {..} -> do
         p <- waitForPeer nodeEvents
-        waitForDisconnect nodeEvents p
+        expectNothingWithin 2 "a disconnection" nodeEvents $ \case
+          PeerEvent (PeerDisconnected p') | p == p' -> Just ()
+          _ -> Nothing
     it "ignores headers sent before the handshake" $ do
       let hs = MHeaders (Headers [(b.header, VarInt 0) | b <- allBlocks])
           react = \case

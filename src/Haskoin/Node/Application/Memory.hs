@@ -31,6 +31,7 @@ module Haskoin.Node.Application.Memory
     memoryHeight,
     memoryBlocks,
     memoryMempool,
+    memoryTx,
   )
 where
 
@@ -152,6 +153,10 @@ memoryBlocks m = Map.size . (.stored) <$> readTVarIO m.state
 -- | The transaction ids of the mempool.
 memoryMempool :: Memory -> IO [TxHash]
 memoryMempool m = Map.keys . (.pool) <$> readTVarIO m.state
+
+-- | A transaction of the mempool, by its id.
+memoryTx :: Memory -> TxHash -> IO (Maybe Tx)
+memoryTx m h = Map.lookup h . (.pool) <$> readTVarIO m.state
 
 -- | The application, for either node. It says it serves the whole chain,
 -- with witness data on a network that has it, and it does.

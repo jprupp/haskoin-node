@@ -124,10 +124,9 @@ a full node.
   on top of the events.
 - The node validates nothing itself: an `Application` does, and the one that
   comes with the package keeps blocks in memory and checks no script.
-- The connections that the node opens are not run by the rules of the
-  reference node yet, only those that it accepts: it does not announce its
-  blocks and transactions to the peers it connected to, and syncs headers
-  from one of them at a time. No address is given to a peer that asks.
+- Headers are still synced by the node's own rules, from one peer at a time,
+  and blocks are fetched when the application asks: the header sync and the
+  block download of the reference nodes are not in yet.
   [docs/full-peer.md](docs/full-peer.md) has the whole list.
 - No Bloom filters (BIP-37), compact block filters (BIP-157) or encrypted
   transport (BIP-324).
@@ -782,22 +781,22 @@ Every module is exposed and can be imported on its own:
   that makes room is chosen as the reference node of the network chooses it
   (`Haskoin.Node.Eviction`), so that an attacker who fills the slots cannot
   push out the peers that are hard to imitate.
-- An inbound peer is judged by the rules of the reference node, run as this
+- Every peer is judged by the rules of the reference node, run as this
   node: Bitcoin Core discourages and drops a peer at its first offence,
   Bitcoin Cash Node keeps a score and does so at 100. A discouraged host is
   turned away while it would take the last inbound slot, and is the first to
   be evicted; a banned one is turned away. Both lists are kept in memory and
   forgotten when the node stops.
-- From an inbound peer, a payload with a wrong checksum or one that does not
-  parse does not end the connection by itself: the machine decides, as the
-  reference node does. A wrong magic or an oversized payload still does.
+- A payload with a wrong checksum does not end the connection by itself: the
+  machine decides, as the reference node does. A payload that does not
+  parse, a wrong magic or an oversized payload still does.
 - A `getdata` is answered one block at a time, so a peer cannot make the node
   hold more than one block for it in memory.
 - A connection of the node to its own listener is closed on both ends: the
   version that arrives carries a nonce of the node.
-- A peer that sends a second version or verack, or does not complete the
-  handshake within `timeout` seconds even while sending other messages, is
-  disconnected.
+- A second version or verack is dropped, as the reference nodes drop it. A
+  peer that does not complete the handshake within `timeout` seconds, even
+  while sending other messages, is disconnected.
 - A peer that sends invalid headers, or does not answer a request for headers in
   time, is never asked for headers again before it disconnects.
 - A syncing peer whose full batch of headers brings nothing new loses its

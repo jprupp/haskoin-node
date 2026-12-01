@@ -64,7 +64,7 @@ spec = do
               _ -> return ()
       withScriptedNode net id script $ noPeerConnectedWithin 2
 
-    it "disconnects a peer that sends its version twice" $ do
+    it "keeps a peer that sends its version twice, as Bitcoin Core does" $ do
       v <- remoteVersion net nodeNetwork =<< randomIO
       let script n r = handshakeThen v (react n r) r
           react n r = \case
@@ -74,7 +74,9 @@ spec = do
             _ -> return ()
       withScriptedNode net id script $ \t -> do
         p <- waitForPeer t
-        waitForDisconnect t p
+        expectNothingWithin 2 "a disconnection" t.events $ \case
+          PeerEvent (PeerDisconnected p') | p == p' -> Just ()
+          _ -> Nothing
 
     it "disconnects a peer that does not complete the handshake" $ do
       remotes <- newEmptyMVar

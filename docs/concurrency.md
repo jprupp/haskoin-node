@@ -32,7 +32,7 @@ Time and randomness are inputs of the transitions, never read inside them.
 | Peer manager | `Haskoin.Node.PeerMgr.peerManager` | the list of connections and their `PeerState`, the address book |
 | Connect loop | `withConnectLoop` | nothing: sends `Connect` |
 | Listeners | `withListeners`, one per `Listener` of the configuration | the listening socket: sends `Accepted` |
-| Driven peer | `Haskoin.Node.Peer.drivenSession`, in place of the peer writer on a connection that a peer opened | the socket's write side and the state of the protocol machine of the connection |
+| Driven peer | `Haskoin.Node.Peer.drivenSession`, in place of the peer writer on a connection that a machine runs | the socket's write side and the state of the protocol machine of the connection |
 | Chain | `Haskoin.Node.Chain` | the header database, `ChainState` |
 | Router | `Haskoin.Node.peerEvents` | its `Router`: the order of each peer's events |
 | Chain events | `Haskoin.Node.chainEvents` | nothing: forwards |
@@ -71,8 +71,9 @@ cancels the thread if it is still there after a timeout (see Peer manager).
 
 ## Driven connections
 
-A connection that a peer opened is run by the protocol machine of the
-reference node (`Haskoin.Node.Driver`). The state of the machine belongs to
+Every connection is run by the protocol machine of the reference node
+(`Haskoin.Node.Driver`), when the peer manager has a backend for it, as it
+has under `withNode`. The state of the machine belongs to
 one thread, the driven peer, which is the only one to step it and the only
 one to write to the socket. It waits on three things in one transaction: the
 mailbox of the peer process, a queue of four frames that the reader fills,
@@ -104,8 +105,11 @@ Three things are shared between driven connections:
 The peer manager hears of a driven connection through `PeerReport` messages
 in its mailbox: the version, the end of the handshake, a ping measured, a
 punishment, the end of the connection. It keeps its own state of the
-connection from them, and its clock only makes sure that a connection that
-was told to close does.
+connection from them. On a connection that a peer opened, its clock only
+makes sure that a connection that was told to close does. On one that the
+node opened, the clock still enforces `timeout`: it asks the machine for a
+ping (`Tell PingRequested`) and takes the machine's report of the pong as
+the answer.
 
 ## Remote model
 

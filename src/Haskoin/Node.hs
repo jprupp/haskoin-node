@@ -360,7 +360,7 @@ peerEvents ch mgr input output = go R.newRouter
         serves <- maybe False servesChain <$> getOnlinePeer mgr p
         -- The protocol machine of a driven connection syncs the headers of
         -- its peer itself, and stores them: the chain does not ask it.
-        when (serves && not p.driven) $ chainPeerConnected ch p
+        when (serves && p.chained) $ chainPeerConnected ch p
         atomically (forward (PeerConnected p))
         return router
       R.Retire p -> do
@@ -388,7 +388,7 @@ peerEvents ch mgr input output = go R.newRouter
     handle online p m = do
       let event = PeerMessage p m
           done
-            | handshake m || online = forward event >> peerMessageDoneSTM p
+            | handshake m || negotiation m || online = forward event >> peerMessageDoneSTM p
             | otherwise = peerMessageDoneSTM p
           now = atomically done
           later f = f done
@@ -401,6 +401,14 @@ peerEvents ch mgr input output = go R.newRouter
           MVerAck -> peerMgrSync mgr >> now
           MAddr (Addr ns)
             | online -> peerMgrAddrs mgr p (map snd ns) >> later (peerMgrThen mgr)
+          -- the headers of a peer that this node chose are still for the
+          -- chain to sync (see 'Haskoin.Node.Driver.forMachine')
+          MHeaders (Headers hs)
+            | online && p.chained -> chainHeaders ch p (map fst hs) >> later (chainThen ch)
+          MInv (Inv ivs)
+            | online && p.chained,
+              bhs@(_ : _) <- [BlockHash iv.invHash | iv <- ivs, isBlock iv] ->
+                chainBlocksAnnounced ch p bhs >> later (chainThen ch)
           _ -> now
         MVersion v ->
           peerMgrVersion mgr p v >> peerMgrSync mgr >> now
@@ -429,6 +437,12 @@ peerEvents ch mgr input output = go R.newRouter
     handshake = \case
       MVersion _ -> True
       MVerAck -> True
+      _ -> False
+    -- what the reference nodes send between their version and their
+    -- verack, which is published as the handshake is
+    negotiation = \case
+      MWtxidRelay -> True
+      MSendAddrV2 -> True
       _ -> False
 
 -- | Launch node process in the foreground.

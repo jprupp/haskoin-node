@@ -17,6 +17,8 @@
 -- node: what a node does, a real one shows. A peer that hangs is a node
 -- stopped with @SIGSTOP@ ('freezeNode'). The tests of peers that break the
 -- rules, which no real node does, keep their scripted peers in memory.
+{-# LANGUAGE RecordWildCards #-}
+
 module Haskoin.Node.RegtestSpec (spec) where
 
 import Control.Concurrent (threadDelay)
@@ -26,7 +28,7 @@ import Control.Exception (finally)
 import Control.Monad (forM_, forever, replicateM_, void, when)
 import Data.ByteString.Char8 qualified as C8
 import Data.Char (isHexDigit)
-import Data.List (find, intercalate, isInfixOf, isPrefixOf, tails)
+import Data.List (intercalate, isInfixOf, isPrefixOf, tails)
 import Data.Maybe (isJust, mapMaybe)
 import Data.Serialize (encode)
 import Data.Set qualified as Set
@@ -156,8 +158,6 @@ peerInfo c i = cli c i ["getpeerinfo"]
 -- | What the node under test does for the nodes that connect to it.
 listenTests :: Impl -> Spec
 listenTests impl = do
-  let net = implNet impl
-
   it "completes the handshake with a node that connects to it" $ withMinedNode impl 1 $ \c ->
     withListeningNode c $ \t -> do
       void $ cli c 0 ["addnode", inboundAddress 0, "onetry"]
@@ -213,16 +213,12 @@ listenTests impl = do
       startNode c 1 []
       void $ cli c 1 ["addnode", inboundAddress 0, "onetry"]
       eventually 120 "node 1 to have the chain" ((== headerHash tip.header) <$> bestOf c 1)
-      Just source <- find (not . (.inbound)) <$> getPeers t.node.peerMgr
       txid <- filter isHexDigit <$> wallet ["sendtoaddress", mineAddress, "1"]
       let wanted = fromString txid
-      receiveWithin 60 "transaction announcement" t.events $ \case
-        PeerEvent (PeerMessage p (MInv (Inv ivs)))
-          | p == source.mailbox && any ((== wanted) . TxHash . (.invHash)) ivs -> Just ()
-        _ -> Nothing
-      Just [tx] <- getTxs net 10 source.mailbox [wanted]
-      -- the application takes the transaction, and tells the node
-      memoryAddTx mem tx `shouldReturn` True
+      -- Node 0 announces the transaction; the machine of the connection
+      -- asks for it and gives it to the application, which tells the node.
+      eventually 60 "the transaction in the mempool of the application" (elem wanted <$> memoryMempool mem)
+      Just tx <- memoryTx mem wanted
       nodeTxAccepted t.node tx
       eventually 90 "node 1 to have the transaction" ((txid `isInfixOf`) <$> cli c 1 ["getrawmempool"])
       misbehaviourLogged c 1 `shouldReturn` False
@@ -317,9 +313,11 @@ chainTests impl = do
       p <- waitForPeer t
       _ <- waitForTip c 0 t
       txid <- fromString <$> wallet ["sendtoaddress", mineAddress, "1"]
+      -- The node negotiated wtxidrelay with Bitcoin Core, as Bitcoin Core
+      -- does, so the announcement names the id of the witness form.
       receiveWithin 60 "transaction announcement" t.events $ \case
         PeerEvent (PeerMessage p' (MInv (Inv ivs)))
-          | p == p' && any ((== txid) . TxHash . (.invHash)) ivs -> Just ()
+          | p == p' && any ((`elem` [InvTx, InvWTx, InvWitnessTx]) . (.invType)) ivs -> Just ()
         _ -> Nothing
       Just [tx] <- getTxs net 10 p [txid]
       txHash tx `shouldBe` txid
@@ -449,7 +447,10 @@ peerTests impl = do
     withRegtestNode c [0] $ \t -> do
       heard <- handshakeHeard t
       let zero = NetworkAddress 0 (inetHostAddress 0 0)
-          ours = buildVersion net 0 0 zero zero 0
+          -- the version of the machine of this node: that of the reference
+          -- node, which brings the newer handshake messages
+          ours = case buildVersion net 0 0 zero zero 0 of
+            Version {..} -> Version {version = 70016, ..}
           facts = Facts {now = 0, best = genesisNode net, known = mempty}
           predicted = case newRemote net mempty AddrIPv4 True 0 0 of
             Model.Remote model -> mapMaybe sent (fst (predict facts (MVersion ours) model))

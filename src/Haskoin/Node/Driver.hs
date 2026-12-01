@@ -90,6 +90,7 @@ module Haskoin.Node.Driver
     Role (..),
     openSession,
     sessionNonce,
+    forMachine,
 
     -- * Steps
     In (..),
@@ -116,6 +117,8 @@ import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64)
@@ -155,8 +158,9 @@ data Backend = Backend
   }
 
 -- | What the connections know of each other: for each, by its number, what
--- the others count.
-newtype Shared = Shared (TVar (Map Int Summary))
+-- the others count; and the transactions that one of them has asked a peer
+-- for, so that the others do not ask for them again.
+data Shared = Shared !(TVar (Map Int Summary)) !(TVar (Set TxHash))
 
 -- | What a connection tells the others.
 data Summary = Summary
@@ -174,7 +178,7 @@ data Summary = Summary
 
 -- | No connection yet.
 newShared :: IO Shared
-newShared = Shared <$> newTVarIO Map.empty
+newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty
 
 -- | Who opened a connection, as the machine of this node is told.
 data Role
@@ -244,7 +248,9 @@ data Outgoing
 
 -- | What a step tells the peer manager.
 data Report
-  = -- | the version of the peer was taken
+  = -- | the connection is open; holds the nonce of the version of this node
+    Opened !Word64
+  | -- | the version of the peer was taken
     SawVersion !Version
   | -- | the handshake is complete
     Handshaken
@@ -283,7 +289,7 @@ openSession b role addrNet local opened seed = case P.machine b.net of
   P.SomeMachine m0 ->
     let m = ours m0
         app = case b.application of ApplicationFor f -> f m
-     in Session m app (honest app (P.start m (setup m)))
+     in Session m app (seamed role (honest app (P.start m (setup m))))
   where
     setup :: P.Machine n -> P.Setup n
     setup _ =
@@ -317,6 +323,37 @@ honest app = \case
   where
     serving = nodeNetwork .|. nodeNetworkLimited .|. nodeWitness .|. nodeBloom .|. nodeCompactFilters .|. nodeP2PV2
     fixed w = (w .&. complement serving) .|. servedServices app
+
+-- | SEAM: on a connection that this node opened, the headers are still
+-- synced by "Haskoin.Node.Chain", which asks one peer at a time and is told
+-- of every @headers@ and block @inv@ ('forMachine'). The machine is
+-- therefore started as if its own sync with the peer had begun, so that it
+-- asks for no headers, and with the peer protected from the eviction of
+-- outbound peers whose chain falls behind, which it could not judge without
+-- the headers. Both go when the header sync of the reference nodes is in
+-- place.
+seamed :: Role -> P.Connection n -> P.Connection n
+seamed RoleInbound c = c
+seamed _ c = case c of
+  P.CoreConnection o s ->
+    let b = s.blocks
+     in P.CoreConnection o s {CS.blocks = b {CS.syncStarted = True, CS.chainSync = b.chainSync {CS.protect = True}}}
+  P.BchnConnection o s ->
+    let b = s.blocks
+     in P.BchnConnection o s {BS.blocks = b {BS.syncStarted = True, BS.chainSync = b.chainSync {BS.protect = True}}}
+
+-- | SEAM: what the machine of a connection is given of a message. On a
+-- connection that this node opened, @headers@ and the blocks of an @inv@
+-- are for "Haskoin.Node.Chain" alone (see 'seamed'); everything else, and
+-- everything on a connection that a peer opened, is for the machine.
+forMachine :: Role -> Message -> Maybe Message
+forMachine RoleInbound m = Just m
+forMachine _ m = case m of
+  MHeaders _ -> Nothing
+  MInv (Inv ivs) -> case filter (not . isBlockInv . (.invType)) ivs of
+    [] -> Nothing
+    rest -> Just (MInv (Inv rest))
+  _ -> Just m
 
 -- | The nonce of the version that the session sends.
 sessionNonce :: Session -> Word64
@@ -612,7 +649,7 @@ gather b app key w = do
   rates <- fetch app.feeRate (nub (wantedTxs <> map txHash (Map.elems transactions <> wholePool)))
   minFee <- app.minFeeRate
   others <- case b.shared of
-    Shared v -> Map.elems . Map.delete key <$> readTVarIO v
+    Shared v _ -> Map.elems . Map.delete key <$> readTVarIO v
   return
     Answers
       { now = floor (t * 1000000),
@@ -800,10 +837,35 @@ advanceOn b key m app c input0 = do
           <> extra
           <> mapMaybe reported effects
   case b.shared of
-    Shared v -> atomically (modifyTVar' v (Map.insert key v1.summary))
-  return (Session m app c', Step {out = outgoing, reports, more = rest, done = v1.closing})
+    Shared v _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
+  wantedNow <- requests a input effects
+  return (Session m app c', Step {out = outgoing, reports, more = wantedNow <> rest, done = v1.closing})
   where
     plain (c', effects) = return (c', effects, [])
+    -- The transactions of an inv to ask the peer for. The machine of
+    -- Bitcoin Core notes an announcement and leaves the asking to the part
+    -- of the node that tracks transaction downloads, which is not ported:
+    -- here the first peer to announce a transaction that the application
+    -- lacks is asked at once, and no other. The machine of Bitcoin Cash
+    -- Node asks by itself.
+    requests :: Answers -> In -> [P.Effect n] -> IO [In]
+    requests a input effects = case (m, input) of
+      (P.BitcoinCore _, InMessage (MInv (Inv ivs)))
+        | any announced effects -> do
+            let new = nub [h | iv <- ivs, isTxInv iv.invType, let h = TxHash iv.invHash, Map.lookup h a.seenTxs == Just False]
+            fresh <- case b.shared of
+              Shared _ asked -> atomically $ do
+                seen <- readTVar asked
+                let unasked = filter (`Set.notMember` seen) new
+                    -- the set is only a recent memory: start again when full
+                    kept = if Set.size seen > 50000 then Set.empty else seen
+                writeTVar asked (foldr Set.insert kept unasked)
+                return unasked
+            return (map (InNotice . RequestTx) fresh)
+      _ -> return []
+    announced e = case e.action of
+      P.Process "transaction announcement" -> True
+      _ -> False
     -- The environment with the verdict on headers, and what stores them if
     -- the step shows that the machine kept them.
     withHeaders :: P.Env n -> [BlockHeader] -> P.Input n -> IO (P.Env n, (P.Connection n, [P.Effect n]) -> IO ())
@@ -878,4 +940,4 @@ data Form = AsStored | Stripped
 -- | Forget a connection that ended.
 closeSession :: Backend -> Int -> IO ()
 closeSession b key = case b.shared of
-  Shared v -> atomically (modifyTVar' v (Map.delete key))
+  Shared v _ -> atomically (modifyTVar' v (Map.delete key))

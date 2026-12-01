@@ -24,10 +24,10 @@ network and what it does not.
   for no service, its `OnlinePeer` has `inbound` set, it is not rotated after
   `maxPeerLife`, its address does not enter the address book, and the header
   sync uses it only if its version says it serves the chain.
-- **The protocol machine of the reference node runs the inbound
-  connections** (`Haskoin.Node.Driver`). The machines of haskoin-core, which
-  until now only predicted the node at the other end, are run as this node
-  on every connection that a peer opens: the handshake, the pings, the
+- **The protocol machine of the reference node runs every connection**
+  (`Haskoin.Node.Driver`). The machines of haskoin-core, which until now
+  only predicted the node at the other end, are run as this node on every
+  connection, those it opens and those it accepts: the handshake, the pings, the
   answers to `getheaders`, `getblocks`, `getdata`, `getblocktxn`, `mempool`
   and `feefilter`, the announcements of blocks (headers, compact blocks or
   inventory, by what the peer asked for) and of transactions, and the
@@ -74,6 +74,21 @@ network and what it does not.
   node under test, through a relay in their pod.
 
 ### Changed
+- **What the node sends is what the reference node sends.** Its version is
+  that of the reference node (70016 on Bitcoin), with the service bits of
+  the application; it negotiates `wtxidrelay`, `sendaddrv2` and `sendcmpct`,
+  so Bitcoin Core announces transactions to it by the id of their witness
+  form (`InvWTx`); it sends `getaddr` and `feefilter`. The pings are those
+  of the machine; `timeout` still drops a peer that the node connected to
+  and that is silent or late with a pong.
+- A second `version` or `verack` is dropped, not punished, as the reference
+  nodes do. `DuplicateVersion` and `DuplicateVerAck` no longer happen.
+- `wtxidrelay` and `sendaddrv2` are published as `PeerMessage` events during
+  the handshake, with `version` and `verack`.
+- On the connections that the node opens, `headers` and the blocks of an
+  `inv` still go to `Haskoin.Node.Chain`, which syncs from one peer at a
+  time, and not to the machine (`forMachine` and `seamed` of the driver):
+  the seam where the header sync of the reference nodes will come in.
 - `maxPeers`, the network groups in use and the slots kept for configured
   peers count only the connections that the node opened.
 - The header database is read through a monad of its own, not a `ReaderT`:
