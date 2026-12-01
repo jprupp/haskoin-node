@@ -218,6 +218,12 @@ network and what it does not.
   flight per peer, which is Bitcoin Core's, kept the node from asking a peer
   whose first request it had ignored in its initial block download, for two
   minutes.
+- `minFeeRate` of `nullApplication` and of the application in memory is 0,
+  the minimum of a mempool that has room (`GetMinFee`): the node raises it
+  to the relay minimum of the reference node for its `feefilter`, as the
+  reference nodes do. At 1000 it was rounded to 959 or 1055 on Bitcoin, and
+  up to 1071 one time in three on Bitcoin Cash, and the peers kept the
+  transactions that pay the minimum from the node.
 
 ## [2.8.0] - Unreleased
 

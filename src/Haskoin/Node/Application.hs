@@ -116,8 +116,14 @@ data Application (n :: P.Node) = Application
     -- bytes: a peer that sent a @feefilter@ is not told of the transactions
     -- below it.
     feeRate :: TxHash -> IO (Maybe Word64),
-    -- | The fee rate below which the mempool takes no transaction, in
-    -- satoshi per 1000 bytes: what the node sends as its @feefilter@.
+    -- | The least fee rate that the mempool takes now, in satoshi per 1000
+    -- bytes, as a full mempool raises it (@CTxMemPool::GetMinFee@): 0 while
+    -- the mempool has room. The node rounds it, raises it to the relay
+    -- minimum of the reference node (100 for Bitcoin Core, 1000 for Bitcoin
+    -- Cash Node), and sends that as its @feefilter@, as the reference nodes
+    -- do. An application that gave 1000 here would have the node send 959
+    -- or 1055 on Bitcoin, and 1071 one time in three on Bitcoin Cash, and
+    -- miss the transactions that pay the minimum.
     minFeeRate :: IO Word64,
     -- | A block of the application as a compact block (BIP 152), with the
     -- short ids that its peers expect: those of witness ids on Bitcoin, of
@@ -160,7 +166,7 @@ nullApplication net =
       knownTx = const (return True),
       mempool = return [],
       feeRate = const (return Nothing),
-      minFeeRate = return 1000,
+      minFeeRate = return 0,
       compactBlock = const (return Nothing),
       reconstruct = const (return P.CompactFailed),
       complete = \_ _ -> return P.CompactFailed

@@ -186,7 +186,8 @@ memoryApplication m = ApplicationFor (const application)
           knownTx = \h -> maybe False (const True) . find h <$> readTVarIO m.state,
           mempool = Map.elems . (.pool) <$> readTVarIO m.state,
           feeRate = \h -> fmap (const defaultRate) . find h <$> readTVarIO m.state,
-          minFeeRate = return defaultRate,
+          -- the mempool is never full, and never raises its minimum
+          minFeeRate = return 0,
           compactBlock = \h -> do
             s <- readTVarIO m.state
             return $ do
