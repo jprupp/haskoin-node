@@ -28,7 +28,7 @@
 --   haskoin-core, such as 'connectBlocks' and 'getAncestor', run in any monad
 --   with a 'BlockHeaders' instance. 'runHeaders' runs them against the
 --   database, so validation and storage are not reimplemented here. The monad
---   that carries the database is a @ReaderT@, and it stays inside this
+--   that carries the database is a function of it, and it stays inside this
 --   module: everything else calls 'runHeaders' and works in plain 'IO'.
 --
 -- * __Separate from syncing.__ This module only knows how headers are laid
@@ -66,9 +66,6 @@ where
 
 import Control.Exception (Exception, throwIO)
 import Control.Monad (guard, unless, when)
-import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.Reader (ReaderT (..))
-import Control.Monad.Trans.State.Strict (StateT (..), gets, modify')
 import Data.ByteString qualified as B
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -243,26 +240,35 @@ storeOps c bn = case c.cf of
 -- | Run header functions of haskoin-core against the database.
 runHeaders ::
   ChainDB -> (forall n. (BlockHeaders n) => n a) -> IO a
-runHeaders c action = case action of HeadersIO r -> runReaderT r c
+runHeaders c action = case action of HeadersIO r -> r c
 
--- | The monad of 'runHeaders': a reader of the database over 'IO'. It is a
--- type of its own because haskoin-core 4 lifts 'BlockHeaders' through every
--- @ReaderT@, so that an instance for @ReaderT ChainDB IO@ would overlap it.
-newtype HeadersIO a = HeadersIO (ReaderT ChainDB IO a)
-  deriving newtype (Functor, Applicative, Monad)
+-- | The monad of 'runHeaders': a function of the database to 'IO', written
+-- out rather than a @ReaderT@, as the package uses no monad transformer but
+-- those of conduits. Its instances are the reader monad's, by hand.
+newtype HeadersIO a = HeadersIO (ChainDB -> IO a)
+
+instance Functor HeadersIO where
+  fmap f (HeadersIO r) = HeadersIO (fmap f . r)
+
+instance Applicative HeadersIO where
+  pure a = HeadersIO (\_ -> pure a)
+  HeadersIO f <*> HeadersIO a = HeadersIO (\c -> f c <*> a c)
+
+instance Monad HeadersIO where
+  HeadersIO a >>= k = HeadersIO $ \c -> a c >>= \x -> case k x of HeadersIO b -> b c
 
 -- | Read and write headers in the database.
 instance BlockHeaders HeadersIO where
-  addBlockHeader bn = HeadersIO . ReaderT $ \c -> writeBatch c.db (storeOps c bn)
+  addBlockHeader bn = HeadersIO $ \c -> writeBatch c.db (storeOps c bn)
   getBlockHeader bh =
-    HeadersIO . ReaderT $ \c -> retrieveCommon c.db c.cf (BlockHeaderKey bh)
-  getBestBlockHeader = HeadersIO . ReaderT $ \c ->
+    HeadersIO $ \c -> retrieveCommon c.db c.cf (BlockHeaderKey bh)
+  getBestBlockHeader = HeadersIO $ \c ->
     (retrieveCommon c.db c.cf BestBlockKey) >>= \case
       Nothing -> throwIO MissingBestBlock
       Just b -> return b
-  setBestBlockHeader bn = HeadersIO . ReaderT $ \c -> insertCommon c BestBlockKey bn
+  setBestBlockHeader bn = HeadersIO $ \c -> insertCommon c BestBlockKey bn
   addBlockHeaders bns =
-    HeadersIO . ReaderT $ \c -> writeBatch c.db $ concatMap (storeOps c) bns
+    HeadersIO $ \c -> writeBatch c.db $ concatMap (storeOps c) bns
 
 -- | Run header functions of haskoin-core against the database without
 -- writing to it: what they read comes from the database, and what they
@@ -276,9 +282,9 @@ instance BlockHeaders HeadersIO where
 tryHeaders ::
   forall a. ChainDB -> (forall n. (BlockHeaders n) => n a) -> IO (a, [BlockNode], Maybe BlockNode)
 tryHeaders c action = case (action :: Trial HeadersIO a) of
-  Trial t -> case runStateT t Pending {nodes = Map.empty, added = [], newBest = Nothing} of
+  Trial t -> case t Pending {nodes = Map.empty, added = [], newBest = Nothing} of
     HeadersIO r -> do
-      (a, p) <- runReaderT r c
+      (a, p) <- r c
       return (a, reverse p.added, p.newBest)
 
 -- | What a trial run would have stored.
@@ -289,18 +295,43 @@ data Pending = Pending
     newBest :: !(Maybe BlockNode)
   }
 
--- | The monad of 'tryHeaders', over any store of headers that it reads.
-newtype Trial m a = Trial (StateT Pending m a)
-  deriving newtype (Functor, Applicative, Monad)
+-- | The monad of 'tryHeaders', over any store of headers that it reads: a
+-- function of what is pending to a result and what is pending after, in the
+-- store's monad. It is the strict state monad written out, as the package
+-- uses no monad transformer but those of conduits.
+newtype Trial m a = Trial (Pending -> m (a, Pending))
+
+instance (Functor m) => Functor (Trial m) where
+  fmap f (Trial t) = Trial (fmap (\(a, p) -> (f a, p)) . t)
+
+instance (Monad m) => Applicative (Trial m) where
+  pure a = Trial (\p -> return (a, p))
+  Trial f <*> Trial a = Trial $ \p0 -> do
+    (g, p1) <- f p0
+    (x, p2) <- a p1
+    return (g x, p2)
+
+instance (Monad m) => Monad (Trial m) where
+  Trial a >>= k = Trial $ \p0 -> do
+    (x, p1) <- a p0
+    case k x of Trial b -> b p1
+
+-- | Change what is pending.
+pendingDo :: (Monad m) => (Pending -> Pending) -> Trial m ()
+pendingDo f = Trial (\p -> let p' = f p in p' `seq` return ((), p'))
+
+-- | Read what is pending, or the store when it has nothing.
+pendingOr :: (Monad m) => (Pending -> Maybe a) -> m a -> Trial m a
+pendingOr f store = Trial $ \p -> case f p of
+  Just a -> return (a, p)
+  Nothing -> (,p) <$> store
 
 instance (BlockHeaders m) => BlockHeaders (Trial m) where
-  addBlockHeader bn = Trial . modify' $ \p ->
+  addBlockHeader bn = pendingDo $ \p ->
     p {nodes = Map.insert (headerHash bn.header) bn p.nodes, added = bn : p.added}
-  getBlockHeader bh = Trial $ do
-    pending <- gets (Map.lookup bh . (.nodes))
-    maybe (lift (getBlockHeader bh)) (return . Just) pending
-  getBestBlockHeader = Trial $ gets (.newBest) >>= maybe (lift getBestBlockHeader) return
-  setBestBlockHeader bn = Trial . modify' $ \p -> p {newBest = Just bn}
+  getBlockHeader bh = pendingOr (fmap Just . Map.lookup bh . (.nodes)) (getBlockHeader bh)
+  getBestBlockHeader = pendingOr (.newBest) getBestBlockHeader
+  setBestBlockHeader bn = pendingDo $ \p -> p {newBest = Just bn}
   addBlockHeaders = mapM_ addBlockHeader
 
 -- | What a run of headers is worth, as the reference nodes tell the cases

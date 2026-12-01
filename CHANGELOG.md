@@ -137,6 +137,10 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **No monad transformers but those of conduits.** The monads of the header
+  store (`HeadersIO`, and the trial run of `tryHeaders`) are newtypes over
+  plain functions with their instances written out; the package no longer
+  depends on `transformers`.
 - **The block download takes the blocks of the connections the node
   opened.** While it runs (`peerMgrSetFetching`), their blocks, compact
   blocks, `blocktxn` and the blocks of a `notfound` go to it and not to the
