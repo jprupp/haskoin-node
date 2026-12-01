@@ -98,20 +98,26 @@ instance KeyValue BestBlockKey BlockNode
 -- | Run header functions of haskoin-core against the database.
 runHeaders ::
   ChainDB -> (forall n. (BlockHeaders n) => n a) -> IO a
-runHeaders c action = (runReaderT action c)
+runHeaders c action = case action of HeadersIO r -> runReaderT r c
+
+-- | The monad of 'runHeaders': a reader of the database over 'IO'. It is a
+-- type of its own because haskoin-core 4 lifts 'BlockHeaders' through every
+-- 'ReaderT', so that an instance for @ReaderT ChainDB IO@ would overlap it.
+newtype HeadersIO a = HeadersIO (ReaderT ChainDB IO a)
+  deriving newtype (Functor, Applicative, Monad)
 
 -- | Read and write headers in the database.
-instance BlockHeaders (ReaderT ChainDB IO) where
-  addBlockHeader bn = ReaderT $ \c -> insertCommon c (nodeKey bn) bn
+instance BlockHeaders HeadersIO where
+  addBlockHeader bn = HeadersIO . ReaderT $ \c -> insertCommon c (nodeKey bn) bn
   getBlockHeader bh =
-    ReaderT $ \c -> retrieveCommon c.db c.cf (BlockHeaderKey bh)
-  getBestBlockHeader = ReaderT $ \c ->
+    HeadersIO . ReaderT $ \c -> retrieveCommon c.db c.cf (BlockHeaderKey bh)
+  getBestBlockHeader = HeadersIO . ReaderT $ \c ->
     (retrieveCommon c.db c.cf BestBlockKey) >>= \case
       Nothing -> error "Could not get best block from database"
       Just b -> return b
-  setBestBlockHeader bn = ReaderT $ \c -> insertCommon c BestBlockKey bn
+  setBestBlockHeader bn = HeadersIO . ReaderT $ \c -> insertCommon c BestBlockKey bn
   addBlockHeaders bns =
-    ReaderT $ \c -> writeBatch c.db $ map (op c) bns
+    HeadersIO . ReaderT $ \c -> writeBatch c.db $ map (op c) bns
     where
       op c bn = case c.cf of
         Nothing -> insertOp (nodeKey bn) bn

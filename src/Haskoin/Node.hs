@@ -159,7 +159,7 @@ import Control.Monad (foldM)
 import Data.Functor ((<&>))
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (ColumnFamily, DB)
-import Haskoin hiding (Chain)
+import Haskoin
 import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Address (withConnection)
 import Haskoin.Node.Block

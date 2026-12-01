@@ -9,7 +9,7 @@ import Control.Monad (forM_, forever, void)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (DB)
-import Haskoin hiding (Chain)
+import Haskoin
 import Haskoin.Node
 import Haskoin.Node.Peer.Lock (Lock (..))
 import Haskoin.Node.Test

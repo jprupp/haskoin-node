@@ -28,7 +28,7 @@ import Data.Time.Clock (NominalDiffTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word8)
 import Database.RocksDB qualified as R
-import Haskoin hiding (Chain)
+import Haskoin
 import Haskoin.Node
 import Haskoin.Node.Address (peerHostAddress)
 import Haskoin.Node.Test (eventually)

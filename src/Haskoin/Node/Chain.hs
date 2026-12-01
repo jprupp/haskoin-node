@@ -110,7 +110,7 @@ import Data.Text (Text)
 import Data.Time.Clock
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Database.RocksDB (ColumnFamily, DB)
-import Haskoin hiding (Chain)
+import Haskoin
 import Haskoin.Node.Chain.Database (ChainDB (..), initChainDB, runHeaders)
 import Haskoin.Node.Chain.Sync
 import Haskoin.Node.Logger
