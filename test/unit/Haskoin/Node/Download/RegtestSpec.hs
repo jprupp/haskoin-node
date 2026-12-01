@@ -9,11 +9,11 @@ module Haskoin.Node.Download.RegtestSpec (spec) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM
-import Control.Monad (forM_, replicateM_, void, when)
+import Control.Monad (forM_, forever, replicateM_, void, when)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as C8
 import Data.Char (isHexDigit, isSpace)
-import Data.List (intercalate)
+import Data.List (intercalate, isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Serialize (encode)
@@ -26,7 +26,9 @@ import Haskoin.Node qualified as NC (NodeConfig (..))
 import Haskoin.Node.Application.Memory
 import Haskoin.Node.Download
 import Haskoin.Node.Test
+import Control.Concurrent.Async (withAsync)
 import NQE (withPublisher, withSubscription)
+import System.Log.FastLogger (fromLogStr)
 import Regtest.Podman
 import System.Environment (lookupEnv)
 import System.IO (hFlush, stdout)
@@ -38,8 +40,9 @@ spec = do
   usable <- if skip then return (Left "HASKOIN_NODE_SKIP_REGTEST set") else runIO podmanUsable
   case usable of
     Left why -> describe "Regtest download" $ it "runs the nodes in Podman" $ pendingWith why
-    Right () -> forM_ [BitcoinCore, BitcoinCashNode] $ \impl ->
+    Right () -> forM_ [BitcoinCore, BitcoinCashNode] $ \impl -> do
       describe ("Download from " <> implName impl) (downloadTests impl)
+      describe ("Interop with " <> implName impl) (interopTests impl)
 
 -- | The height of the chain that the tests mine.
 chainLength :: Int
@@ -223,6 +226,91 @@ downloadTests impl = do
                 show secs,
                 "s"
               ]
+
+-- | The whole node against a real one of each network: it syncs a chain
+-- from node 0 through the header sync of the reference node and the block
+-- download at the tip, serves it to node 1, which knows only this node, and
+-- passes on the blocks found after; on Bitcoin over the encrypted
+-- transport, with compact blocks on the connection it opened. Neither real
+-- node bans it or logs that it misbehaved, and nor does it log that of
+-- them.
+interopTests :: Impl -> Spec
+interopTests impl = do
+  let net = implNet impl
+  it "syncs from one node and serves another, both ways, with nothing against either" $ withContainer impl $ \c -> do
+    startNode c 0 []
+    let wallet args = cli c 0 ("-rpcwallet=w" : args)
+    void $ cli c 0 ["createwallet", "w"]
+    addr <- trim <$> wallet ["getnewaddress"]
+    void $ mineTo c 0 120 addr
+    warnings <- newTVarIO []
+    mem <- newMemory net
+    listener <- inboundListener c 0
+    a0 <- hostAddress c 0
+    let capture =
+          Logger
+            { level = LevelWarn,
+              source = "",
+              push = \s -> atomically (modifyTVar' warnings (C8.unpack (fromLogStr s) :))
+            }
+        cfg pub x =
+          (setTimeout 600 x)
+            { NC.pub = pub,
+              NC.application = memoryApplication mem,
+              NC.listen = [listener],
+              NC.maxInbound = 8,
+              NC.v2Transport = True,
+              NC.logger = capture
+            }
+    withPublisher $ \pub ->
+      withSubscription pub $ \_ ->
+        withTestNode net [a0] withConnection (cfg pub) $ \t -> do
+          let dcfg =
+                DownloadConfig
+                  { node = t.node,
+                    events = pub,
+                    net = net,
+                    application = memoryApplication mem,
+                    store = \_ _ -> return (),
+                    workers = 0,
+                    downloadParams = params net,
+                    startMode = Tip,
+                    logger = capture
+                  }
+              -- the application tells the node of its new tip
+              told = forever $ do
+                tip <- memoryTip mem
+                chainGetBlock t.node.chain tip >>= mapM_ (nodeNewTip t.node . pure . (.header))
+                waitUntil 600 "a new tip" ((/= tip) <$> memoryTip mem)
+              tipOf i = fromString . trim <$> cli c i ["getbestblockhash"]
+          withDownloader dcfg $ \dl -> withAsync told $ \_ -> do
+            tip0 <- tipOf 0
+            waitUntil 120 "the chain of node 0 in the application" ((== tip0) <$> memoryTip mem)
+            -- node 1 knows only this node
+            startNode c 1 []
+            void $ cli c 1 ["addnode", inboundAddress 0, "onetry"]
+            waitUntil 120 "node 1 to have the chain" ((== tip0) <$> tipOf 1)
+            -- blocks found after, with a transaction each, reach both
+            replicateM_ 3 $ do
+              void $ wallet ["sendtoaddress", addr, "1"]
+              threadDelay 1000000
+              void $ mine c 0 1
+              tip <- tipOf 0
+              waitUntil 60 "the new block in the application" ((== tip) <$> memoryTip mem)
+              waitUntil 60 "the new block in node 1" ((== tip) <$> tipOf 1)
+            st <- downloadStats dl
+            report impl ("interop: " <> show st.rebuilt <> " blocks rebuilt from compact blocks")
+            when (impl == BitcoinCore) $ do
+              forM_ [0, 1] $ \i -> do
+                info <- cli c i ["getpeerinfo"]
+                info `shouldSatisfy` isInfixOf "\"transport_protocol_type\": \"v2\""
+              st.rebuilt `shouldSatisfy` (> 0)
+            forM_ [0, 1] $ \i -> do
+              banned <- cli c i ["listbanned"]
+              filter (not . isSpace) banned `shouldBe` "[]"
+              misbehaviourLogged c i `shouldReturn` False
+            ws <- readTVarIO warnings
+            filter (\w -> any (`isInfixOf` w) ["misbehaved", "Banning", "Discouraging"]) ws `shouldBe` []
 
 -- | Print a line of measurement.
 report :: Impl -> String -> IO ()

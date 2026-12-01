@@ -156,6 +156,7 @@ test-suite spec
     , containers
     , data-default
     , directory
+    , fast-logger
     , filepath
     , haskoin-core
     , haskoin-node

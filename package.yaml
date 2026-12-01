@@ -91,6 +91,7 @@ tests:
     dependencies:
       - async
       - base64
+      - fast-logger
       - bytestring
       - cereal
       - conduit
