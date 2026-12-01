@@ -72,6 +72,10 @@ cancels the thread if it is still there after a timeout (see Peer manager).
 `Haskoin.Node.Peer.Remote` runs haskoin-core's protocol machine of the node
 at the other end. `sendMessage` judges a message and commits the new model
 in one transaction, so the model sees messages in the order they are queued.
+The variable of a peer holds a `Remote`, which hides the node of its `Model`
+(Bitcoin Core or Bitcoin Cash Node); a judgement replaces it whole, with a
+model of the same node, so no thread can see a state of one node stepped by
+the rules of the other.
 
 **Audit: time could go backwards.** The time in the facts of a message is
 read before the transaction. Two threads sending at once could commit in the

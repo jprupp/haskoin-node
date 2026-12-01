@@ -4,7 +4,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.8.0] - Unreleased
+
+Needs haskoin-core 4, and GHC 9.10 or later with it. The protocol machines
+of haskoin-core 4 name their node in their types, and its header functions
+give an error value where they stopped the program. This breaks code that
+sets `permissions`, matches the action of a `Refused` judgement, calls
+`chainGetSplitBlock`, or uses the models of `Haskoin.Node.Peer.Remote`
+directly. Until haskoin-core 4.0.0 is on Hackage, `stack.yaml` takes it from
+a commit of its repository; the release must replace that pin.
+
+### Changed
+- **Needs haskoin-core 4.0** (`>= 4.0 && < 4.1`), and so GHC 9.10 or later.
+  haskoin-core 4 exports a type `Chain` from `Haskoin`, the family of a
+  network, which clashes with the `Chain` of `Haskoin.Node` in a module that
+  imports both whole: write `import Haskoin hiding (Chain)`.
+- **The models of peers name their node inside, and nothing else does.** A
+  `Remote` holds a `Model n` of Bitcoin Core or of Bitcoin Cash Node, chosen
+  from the network by `newRemote`, and every step of the machine happens on
+  the model, where the types keep the rules, the state and the environment of
+  one node together. The rest of the package, and its events, see only the
+  `Remote` and the `Judgement`. Carrying the node as a type parameter
+  through `Peer`, the peer manager and the node was rejected: it would put a
+  parameter on every public type for one module, and a program that reads
+  its network when it runs would still need the existential. No cast is
+  made anywhere.
+- `Refused` names a `Punishment` (`BanScore`, `Discouraged`, `Banned`,
+  `Disconnects`) where it named a protocol `Action`, whose type now takes
+  the node. A judgement still says what the node would do, and still reads
+  the same in the log.
+- `permissions` of `NodeConfig` and `PeerMgrConfig` is a `Grants`: a set of
+  permissions for Bitcoin Core (`core`) and one for Bitcoin Cash Node
+  (`bchn`), since haskoin-core types a permission for its node
+  (`PermDownload` is Bitcoin Core's only). `grants` gives the same set to
+  both: write `grants (Set.fromList [PermMempool])` where you wrote
+  `Set.fromList [PermMempool]`. `mempty` grants nothing, as before.
+  `grantsFor` gives the set of the node of a machine. `newRemote` takes a
+  `Grants`.
+- `predict`, `remoteSetup` and `remoteConnection` work on the `Model` inside
+  a `Remote`, whose effects, setup and state name the node: match
+  `Remote m` and write `predict facts msg m`, `modelSetup m` and
+  `modelConnection m`. `remoteSetup` and `remoteConnection` are renamed so.
+- `chainGetSplitBlock` gives `IO (Maybe BlockNode)`: `Nothing` when the
+  database lacks an ancestor of one of the nodes, where haskoin-core 3
+  stopped the program. A database that only the node writes never does.
+- When the database lacks an ancestor of the block that a request for
+  headers starts from, the block locator cannot be built: the error is
+  logged, and the peer is let go as one that sent bad headers, where the
+  chain process used to stop with the node.
+- `peerHostAddress` gives the zero address for any address that is not IPv4
+  or IPv6, now that haskoin-core's `sockToHostAddress` gives a `Maybe`.
+- Headers sync against the anchor of validation of the network as well as
+  its checkpoints: haskoin-core 4's `connectBlocks` pins it as a checkpoint.
+  A header at its height must have its hash, and once the best header is
+  past it no header at or below it is taken. On regtest it is the genesis
+  block, so the tests are unchanged by it.
+
+### Added
+- `Punishment`, `Grants`, `grants` and `grantsFor`, re-exported from
+  `Haskoin.Node`, and `Model`, `modelSetup` and `modelConnection` in
+  `Haskoin.Node.Peer.Remote`.
+- Tests: the model takes the permissions of the node of its network, and a
+  refusal names the disconnection of Bitcoin Core and the ban score of
+  Bitcoin Cash Node.
+
+### Removed
+- `directory` and `process` from the dependencies of the tests, which used
+  neither since the regtest tests moved to podman-test, and which
+  `-Wunused-packages` warned of.
 
 ## [2.7.0] - 2026-11-25
 

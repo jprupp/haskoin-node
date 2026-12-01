@@ -63,8 +63,11 @@
 -- = One code base for both nodes
 --
 -- The machines of haskoin-core name their node in their types: a
--- @'P.Machine' n@ steps a @'P.Connection' n@ with an @'P.Env' n@, and
--- gives @'P.Effect' n@, where @n@ is @'P.Core@ or @'P.Bchn@. A constructor
+-- @'Haskoin.Network.Protocol.Machine' n@ steps a
+-- @'Haskoin.Network.Protocol.Connection' n@ with an
+-- @'Haskoin.Network.Protocol.Env' n@, and gives
+-- @'Haskoin.Network.Protocol.Effect' n@, where @n@ is the node, @Core@ or
+-- @Bchn@ of t'Haskoin.Network.Protocol.Node'. A constructor
 -- that only one node has, such as the ban score of Bitcoin Cash Node, exists
 -- only at its type. haskoin-node learns its network when it runs, from its
 -- configuration, so it cannot fix @n@ in its own types.
@@ -140,8 +143,9 @@ import Haskoin.Network.Protocol.BitcoinCore qualified as Core
 data Remote where
   Remote :: !(Model n) -> Remote
 
--- | The model of one connection to a node of kind @n@, @'P.Core@ or
--- @'P.Bchn@: the machine of the node, and the connection as it sees it.
+-- | The model of one connection to the node @n@, @Core@ or @Bchn@ of
+-- t'Haskoin.Network.Protocol.Node': the machine of the node, and the
+-- connection as it sees it.
 data Model (n :: P.Node) = Model
   { -- | the rules of the node, with its options
     machine :: !(P.Machine n),
@@ -185,7 +189,8 @@ instance Monoid Grants where
   mempty = Grants {core = mempty, bchn = mempty}
 
 -- | The same permissions from either node, such as
--- @grants ('Set.fromList' ['P.PermMempool', 'P.PermNoBan'])@. Only a
+-- @grants ('Data.Set.fromList' ['Haskoin.Network.Protocol.PermMempool',
+-- 'Haskoin.Network.Protocol.PermNoBan'])@. Only a
 -- permission that both nodes have can be written here.
 grants :: (forall n. P.Permissions n) -> Grants
 grants ps = Grants {core = ps, bchn = ps}
@@ -312,7 +317,8 @@ data Judgement
   deriving (Eq, Show)
 
 -- | What the node would do to this node for a message: the actions of
--- 'P.Action' that a judgement refuses for, of either node. A judgement names
+-- t'Haskoin.Network.Protocol.Action' that a judgement refuses for, of either
+-- node. A judgement names
 -- no node, so that the rest of haskoin-node, and its events, need not know
 -- which node a peer runs.
 data Punishment

@@ -96,13 +96,14 @@
 --               cf = Nothing,
 --               peers = [],
 --               discover = True,
---               address = NetworkAddress 0 (sockToHostAddress (SockAddrInet 0 0)),
+--               address = NetworkAddress 0 (inetHostAddress 0 0),
 --               net = btc,
 --               pub = pub,
 --               timeout = 120,
 --               maxPeerLife = 48 * 3600,
 --               connect = 'withConnection',
---               logger = logger
+--               logger = logger,
+--               permissions = mempty
 --             }
 --     'withNode' cfg $ \\node -> forever $
 --       'receive' events >>= \\case
@@ -219,7 +220,7 @@ data NodeConfig = NodeConfig
     -- @'grants' ('Data.Set.singleton' 'Haskoin.Network.Protocol.PermMempool')@
     -- to ask for their mempool. Nothing in the protocol tells a peer its
     -- permissions, so the operator who set them up says them here, for each
-    -- kind of node (t'Grants'). Every message to a peer is judged by a model
+    -- kind of node, as a t'Grants'. Every message to a peer is judged by a model
     -- of its node first, which knows these permissions
     -- ("Haskoin.Node.Peer.Remote"). Peers that the node discovers grant none.
     permissions :: !Grants

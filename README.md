@@ -157,8 +157,8 @@ ls /usr/include/rocksdb/c.h            # or $(brew --prefix)/include/rocksdb/c.h
 
 ### Compiler
 
-It needs GHC 9.2 or later, because it uses `OverloadedRecordDot`. It is built
-and tested with the GHC of the Stackage nightly in `stack.yaml`.
+It needs GHC 9.10 or later, as haskoin-core 4 does. It is built and tested
+with the GHC of the Stackage nightly in `stack.yaml`.
 
 ### With Cabal
 
@@ -182,8 +182,8 @@ add it and its dependencies to `stack.yaml`:
 
 ```yaml
 extra-deps:
-  - haskoin-node-2.6.0
-  - haskoin-core-2.0.0
+  - haskoin-node-2.8.0
+  - haskoin-core-4.0.0
   - secp256k1-haskell-3.0.0
   - base16-2.0
   - rocksdb-haskell-jprupp-2.8.0
@@ -228,10 +228,9 @@ This program connects to Bitcoin, syncs headers, and prints what happens:
 import Control.Monad (forever)
 import Data.Default (def)
 import Database.RocksDB (Config (..), withDB)
-import Haskoin (BlockNode (..), NetworkAddress (..), btc, sockToHostAddress)
+import Haskoin (BlockNode (..), NetworkAddress (..), btc, inetHostAddress)
 import Haskoin.Node
 import NQE (receive, withPublisher, withSubscription)
-import Network.Socket (SockAddr (..))
 
 main :: IO ()
 main =
@@ -246,7 +245,7 @@ main =
                     cf = Nothing,
                     peers = [],
                     discover = True,
-                    address = NetworkAddress 0 (sockToHostAddress (SockAddrInet 0 0)),
+                    address = NetworkAddress 0 (inetHostAddress 0 0),
                     net = btc,
                     pub = pub,
                     timeout = 120,
@@ -268,6 +267,11 @@ main =
 
 Subscribe to the publisher before calling `withNode`, as here, or you may miss
 the first events.
+
+Import from `Haskoin` by name, as here, or hide its `Chain`: haskoin-core 4
+exports a type `Chain`, the family of a network (Bitcoin or Bitcoin Cash),
+which clashes with the `Chain` process of `Haskoin.Node` when both modules
+are imported whole. `import Haskoin hiding (Chain)` keeps the rest.
 
 ## Tutorial: a block watcher
 
@@ -492,13 +496,15 @@ owner shared by all their callers.
 best <- chainGetBest node.chain
 mnode <- chainGetBlock node.chain someHash
 isMain <- chainBlockMain node.chain someHash
-fork <- chainGetSplitBlock node.chain nodeA nodeB
+mfork <- chainGetSplitBlock node.chain nodeA nodeB
 parents <- chainGetParents node.chain height top
 synced <- chainIsSynced node.chain
 ```
 
-`chainRunHeaders` runs the header functions of haskoin-core, such as `getAncestor`,
-against the database of the chain.
+`chainGetSplitBlock` gives `Nothing` only when the database lacks an
+ancestor of one of the two nodes, which a database that only the node writes
+never does. `chainRunHeaders` runs the header functions of haskoin-core, such
+as `getAncestor`, against the database of the chain.
 
 ### Static peers
 
@@ -544,8 +550,9 @@ peer runs one, as a model of the node at the other end
 - `Allowed`: the node takes it, and answers it if it is a request.
 - `Unanswered`: the node drops it without a word. `getData`, `getBlocks` and
   `getTxs` give `Nothing` at once rather than wait for their timeout.
-- `Refused`: the node would add to this node's ban score, discourage it,
-  ban it, or close the connection. The peer process does not send it, and
+- `Refused`: the node would add to this node's ban score (`BanScore`, on
+  Bitcoin Cash Node only), discourage it (`Discouraged`), ban it (`Banned`),
+  or close the connection (`Disconnects`). The peer process does not send it, and
   logs a warning with the reason and the upstream line, such as
   `not sending cmd "mempool": the node would disconnect (ProtocolViolation):
   mempool request with bloom filters disabled (src/net_processing.cpp:5195)`.
@@ -565,11 +572,19 @@ node with `-whitelist` or `-whitebind`. If you run the nodes of `peers`, say
 it in `permissions`:
 
 ```haskell
-cfg {peers = ["127.0.0.1:8335"], permissions = Set.fromList [PermMempool, PermNoBan]}
+cfg {peers = ["127.0.0.1:8335"], permissions = grants (Set.fromList [PermMempool, PermNoBan])}
 ```
 
 The permissions apply to the configured peers only, since a peer found
 through discovery has granted none.
+
+`permissions` is a `Grants`: a set of permissions for Bitcoin Core (`core`)
+and one for Bitcoin Cash Node (`bchn`), and the model of a peer takes the one
+of the node of the network. haskoin-core types a permission for its node, so
+that `PermDownload`, which only Bitcoin Core has, cannot be granted by Bitcoin
+Cash Node. `grants` gives the same set to both, for the permissions that both
+nodes have; write the record to grant one that only one node has, as in
+`mempty {core = Set.singleton PermDownload}`.
 
 The model knows the protocol exactly and the chain of the node only as well
 as this node does. It takes the node to have every block it is asked for, so
@@ -610,7 +625,7 @@ An alert on errors is then an alert about the node, not about the network.
 | `maxPeerLife` | Seconds after which a peer is dropped, so that connections rotate. Not the peers of `peers`: a configured peer is kept |
 | `connect`     | How to open a connection; usually `withConnection`                        |
 | `logger`      | Where to log; see `withLogger`                                            |
-| `permissions` | Permissions that the nodes of `peers` grant this node with `-whitelist` or `-whitebind`, such as `PermMempool`; see [What a peer allows](#what-a-peer-allows) |
+| `permissions` | Permissions that the nodes of `peers` grant this node with `-whitelist` or `-whitebind`, for each node, such as `grants (Set.singleton PermMempool)`; see [What a peer allows](#what-a-peer-allows) |
 
 ## Module overview
 
@@ -620,7 +635,7 @@ An alert on errors is then an alert about the node, not about the network.
 | -------------- | --------------------------------------------------------------------------- |
 | Node           | `NodeConfig`, `NodeEvent`, `Node`, `withNode`, `withConnection`              |
 | Peers          | `Peer`, `PeerEvent`, `PeerException`, `sendMessage`, `judgeMessage`, `getBlocks`, `getTxs`, `getData`, `pingPeer`, `killPeer`, `newOwner`, `reservePeer`, `releasePeer`, `newPeer` |
-| Models of peers | `Judgement`, `judgementText`, `expectsReject`, `Permission`, `Permissions` |
+| Models of peers | `Judgement`, `Punishment`, `judgementText`, `expectsReject`, `Grants`, `grants`, `grantsFor`, `Permission`, `Permissions` |
 | Blocks         | `blockMutation`, `BlockMutation`, `witnessCheck`, `WitnessCheck`, `segWitHeight` |
 | Peer manager   | `PeerMgr`, `OnlinePeer`, `PeerState`, `Stage`, `DisconnectReason`, `getPeers`, `getOnlinePeer`, `toSockAddr`, `isRoutable` |
 | Chain          | `Chain`, `ChainEvent`, `chainGetBest`, `chainGetBlock`, `chainGetAncestor`, `chainGetParents`, `chainGetSplitBlock`, `chainBlockMain`, `chainIsSynced`, `chainHasHeaders`, `chainRunHeaders` |
@@ -696,6 +711,11 @@ Every module is exposed and can be imported on its own:
   before it is tried again, up to ten minutes. A relayed address whose peer
   broke the protocol is not tried again for a day. Static peers are never
   banned, and wait at most ten minutes.
+- A header at the height of a checkpoint of the network must have its hash,
+  and so must one at the height of its anchor of validation (`anchor` of the
+  network in haskoin-core 4), which is pinned as a checkpoint. Once the best
+  header is past one of them, no header at or below it is taken, so a reorg
+  below it is refused. On regtest the anchor is the genesis block.
 - Headers are not reported as synced until they have the minimum chain work of
   the network. Above that work, forks from far below the tip on a chain with
   less work are refused.

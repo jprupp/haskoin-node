@@ -30,6 +30,30 @@ spec = do
     it "is allowed by Bitcoin Cash Node that offers Bloom filters" $
       fst (judge (facts bch) MMempool (handshaken bch mempty bloom)) `shouldBe` Allowed
 
+  describe "the permissions of the configuration" $ do
+    -- the configuration holds a set for each node; a model takes the one of
+    -- the node of its network
+    let onlyBchn = mempty {bchn = Set.singleton P.PermMempool} :: Grants
+        onlyCore = mempty {core = Set.fromList [P.PermMempool, P.PermDownload]} :: Grants
+    it "are those of Bitcoin Core on a Bitcoin network" $ do
+      fst (judge (facts btc) MMempool (handshaken btc onlyBchn plain)) `shouldSatisfy` refused
+      fst (judge (facts btc) MMempool (handshaken btc onlyCore plain)) `shouldBe` Allowed
+    it "are those of Bitcoin Cash Node on a Bitcoin Cash network" $ do
+      fst (judge (facts bch) MMempool (handshaken bch onlyCore plain)) `shouldSatisfy` refused
+      fst (judge (facts bch) MMempool (handshaken bch onlyBchn plain)) `shouldBe` Allowed
+
+  describe "a refusal" $ do
+    it "names what Bitcoin Core would do" $
+      fst (judge (facts btc) MMempool (handshaken btc mempty plain))
+        `shouldSatisfy` \case
+          Refused (Disconnects _) _ -> True
+          _ -> False
+    it "names the ban score of Bitcoin Cash Node" $
+      fst (judge (facts bch) MGetAddr (fresh bch mempty))
+        `shouldSatisfy` \case
+          Refused (BanScore n) _ -> n > 0
+          _ -> False
+
   describe "the version of the node" $ do
     it "replays the messages sent before it with the options it gives" $ do
       -- the mempool request is judged with the defaults of Bitcoin Cash
