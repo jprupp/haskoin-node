@@ -24,7 +24,3 @@ TAGS
 dist-newstyle/
 # The work folder of the documentation (haskell-dev docs, of jprupp/tools)
 .stack-work-docs/
-# The work folder of the Liquid Haskell build (scripts/liquid.sh)
-.stack-work-liquid/
-# The annotation files that Liquid Haskell writes next to each module
-.liquid/

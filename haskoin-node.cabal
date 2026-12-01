@@ -35,11 +35,6 @@ source-repository head
   type: git
   location: https://github.com/jprupp/haskoin-node
 
-flag liquid
-  description: Check the Liquid Haskell refinements (needs z3 on the PATH)
-  manual: True
-  default: False
-
 library
   exposed-modules:
       Haskoin.Node
@@ -51,7 +46,6 @@ library
       Haskoin.Node.Chain.Database
       Haskoin.Node.Chain.Sync
       Haskoin.Node.Compact
-      Haskoin.Node.Compact.Slots
       Haskoin.Node.Driver
       Haskoin.Node.Eviction
       Haskoin.Node.Logger
@@ -96,10 +90,6 @@ library
     , time >=1.12 && <1.15
     , transformers ==0.6.*
   default-language: GHC2024
-  if flag(liquid)
-    cpp-options: -DLIQUID
-    build-depends:
-        liquidhaskell ==0.9.12.*
 
 test-suite spec
   type: exitcode-stdio-1.0

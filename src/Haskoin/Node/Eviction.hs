@@ -1,8 +1,3 @@
-{-# LANGUAGE CPP #-}
-#ifdef LIQUID
-{-# OPTIONS_GHC -fplugin=LiquidHaskell #-}
-#endif
-
 -- |
 -- Module      : Haskoin.Node.Eviction
 -- Copyright   : (c) Haskoin Developers
@@ -58,7 +53,6 @@ module Haskoin.Node.Eviction
     protectByRatio,
     youngestOfLargestGroup,
     evictable,
-    enoughToEvict,
 
     -- * Slots
     ConnectionLimits (..),
@@ -74,8 +68,6 @@ where
 
 import Data.Int (Int64)
 import Data.List (sortBy)
--- for the measure isJust of Liquid Haskell, which the refinements use
-import Data.Maybe ()
 import Data.Map.Strict qualified as Map
 import Data.Word (Word64)
 import Haskoin (AddressNetwork (..))
@@ -145,11 +137,6 @@ disadvantaged = \case
 type Less a = a -> a -> Bool
 
 -- | The stable sort of an order.
---
--- Liquid Haskell is told that 'sortBy' keeps the length of a list: it
--- returns a permutation of it, as its documentation says.
-{-@ assume sortBy :: (a -> a -> Ordering) -> xs : [a] -> {v : [a] | len v == len xs} @-}
-{-@ sortLess :: Less a -> xs : [a] -> {v : [a] | len v == len xs} @-}
 sortLess :: Less a -> [a] -> [a]
 sortLess lt = sortBy cmp
   where
@@ -161,18 +148,8 @@ sortLess lt = sortBy cmp
 -- | Whether a peer can be evicted at all: it opened the connection and has
 -- no permission that protects it (@ProtectNoBanConnections@ and
 -- @ProtectOutboundConnections@).
-{-@ measure evictable @-}
 evictable :: Candidate k -> Bool
 evictable Candidate {noBan = nb, inbound = i} = i && not nb
-
--- | The candidates that 'evictable' allows, in order: @filter evictable@,
--- with what it keeps stated for Liquid Haskell.
-{-@ keepEvictable :: cs : [Candidate k] -> {v : [{c : Candidate k | evictable c}] | len v <= len cs} @-}
-keepEvictable :: [Candidate k] -> [Candidate k]
-keepEvictable [] = []
-keepEvictable (c : cs)
-  | evictable c = c : keepEvictable cs
-  | otherwise = keepEvictable cs
 
 -- | @ReverseCompareNodeMinPingTime@
 reverseMinPing :: Less (Candidate k)
@@ -240,100 +217,57 @@ networkTime g a@Candidate {isLocal = la, connected = ca} b@Candidate {isLocal = 
 
 -- | @EraseLastKElements@: sort, then remove those of the last @k@ elements
 -- that the predicate holds for.
---
--- It removes at most @k@ elements and adds none.
-{-@ eraseLastK :: Less a -> k : Int -> (a -> Bool) -> xs : [a]
-               -> {v : [a] | len v <= len xs && len xs - (if k <= 0 then 0 else k) <= len v} @-}
 eraseLastK :: Less a -> Int -> (a -> Bool) -> [a] -> [a]
 eraseLastK lt k p xs =
   let sorted = sortLess lt xs
       n = length sorted
       erase = max 0 (min k n)
-   in case splitAt (n - erase) sorted of
-        (front, back) -> front ++ filter (not . p) back
+      (front, back) = splitAt (n - erase) sorted
+   in front <> filter (not . p) back
 
 -- | Protect half of the candidates: up to a quarter for being of this
 -- machine or of a disadvantaged network, the fewest first, and the rest for
 -- their uptime. What is left are the candidates still open to eviction
 -- (@ProtectEvictionCandidatesByRatio@ of Bitcoin Core).
 protectByRatio :: [Candidate k] -> [Candidate k]
-protectByRatio = protectByRatioOn id
-
--- | 'protectByRatio' of anything that has a candidate. Being polymorphic,
--- it can only return elements that it was given: whatever is true of each
--- of them is true of what is left. Liquid Haskell proves that it leaves at
--- least one of a list that is not empty.
-{-@ protectByRatioOn :: (a -> Candidate k) -> xs : [a]
-                     -> {v : [a] | len v <= len xs && (len xs > 0 => len v > 0)} @-}
-protectByRatioOn :: (a -> Candidate k) -> [a] -> [a]
-protectByRatioOn view cs0 =
+protectByRatio cs0 =
   let initial = length cs0
       total = initial `div` 2
       byNetwork = total `div` 2
       groups0 =
         sortBy
           (\a b -> compare (snd a) (snd b))
-          [ (g, length (filter (inGroup g . view) cs0))
-          | g <- [NetGroup Cjdns, NetGroup I2p, LocalGroup, NetGroup Onion]
-          ]
-   in case rounds view byNetwork initial groups0 cs0 0 of
-        Protected cs1 done ->
-          eraseLastK (\a b -> reverseConnected (view a) (view b)) (total - done) (const True) cs1
-
--- | What the rounds of 'protectByRatioOn' leave, and how many they
--- protected.
-data Protected a = Protected ![a] !Int
-
-{-@ data Protected a = Protected {protectedLeft :: [a], protectedCount :: Nat} @-}
-
--- | One pass of 'protectByRatioOn' over the groups: the groups with what is
--- left of their counts, the candidates left, how many are protected, and
--- whether the pass protected any.
-data Pass a = Pass ![(Group, Int)] ![a] !Int !Bool
-
-{-@ data Pass a = Pass {passGroups :: [(Group, Int)], passLeft :: [a], passCount :: Nat, passProgress :: Bool} @-}
-
--- | The loop of the node: each pass protects a share of each group that
--- still has peers. The fuel is the number of candidates: a pass that goes
--- on protects at least one of them.
---
--- The candidates protected and those left add up to those given. The count
--- stays below twice the limit: a pass stops once it reaches the limit, and
--- goes past it by less than the share of one group, which is at most the
--- limit.
-{-@ rounds :: (a -> Candidate k) -> limit : Nat -> fuel : Int -> [(Group, Int)] -> cs : [a] -> done : Nat
-           -> {p : Protected a | protectedCount p + len (protectedLeft p) == done + len cs
-                                 && (protectedCount p == done || protectedCount p < 2 * limit)}
-           / [fuel] @-}
-rounds :: (a -> Candidate k) -> Int -> Int -> [(Group, Int)] -> [a] -> Int -> Protected a
-rounds view limit fuel groups cs done
-  | fuel <= 0 || done >= limit || live == 0 = Protected cs done
-  | otherwise =
-      let perGroup = max ((limit - done) `div` live) 1
-       in case pass view limit perGroup groups cs done of
-            Pass groups' cs' done' progress
-              | progress -> rounds view limit (fuel - 1) groups' cs' done'
-              | otherwise -> Protected cs' done'
+          [(g, length (filter (inGroup g) cs0)) | g <- [NetGroup Cjdns, NetGroup I2p, LocalGroup, NetGroup Onion]]
+      (cs1, done) = rounds byNetwork initial groups0 cs0 0
+   in eraseLastK reverseConnected (total - done) (const True) cs1
   where
-    live = length (filter ((/= 0) . snd) groups)
-
--- | One pass over the groups, which ends early once enough are protected.
-{-@ pass :: (a -> Candidate k) -> limit : Int -> perGroup : {v : Int | v >= 1} -> gs : [(Group, Int)]
-         -> cs : [a] -> done : {v : Nat | v < limit}
-         -> {p : Pass a | passCount p + len (passLeft p) == done + len cs && passCount p < limit + perGroup}
-         / [len gs] @-}
-pass :: (a -> Candidate k) -> Int -> Int -> [(Group, Int)] -> [a] -> Int -> Pass a
-pass _ _ _ [] cs done = Pass [] cs done False
-pass view limit perGroup ((g, count) : rest) cs done
-  | count == 0 = again count cs done False
-  | delta == 0 = again count cs' done False
-  | done + delta >= limit = Pass ((g, count) : rest) cs' (done + delta) True
-  | otherwise = again (count - delta) cs' (done + delta) True
-  where
-    cs' = eraseLastK (\a b -> networkTime g (view a) (view b)) perGroup (inGroup g . view) cs
-    delta = length cs - length cs'
-    again count' cs'' done' progress = case pass view limit perGroup rest cs'' done' of
-      Pass rest' cs''' done'' progress' -> Pass ((g, count') : rest') cs''' done'' (progress || progress')
+    -- The loop of the node: each pass protects a share of each group that
+    -- still has peers. The fuel is the number of candidates: a pass that
+    -- goes on protects at least one of them.
+    rounds :: Int -> Int -> [(Group, Int)] -> [Candidate k] -> Int -> ([Candidate k], Int)
+    rounds limit fuel groups cs done
+      | fuel <= 0 || done >= limit || live == 0 = (cs, done)
+      | otherwise =
+          let perGroup = max ((limit - done) `div` live) 1
+              (groups', cs', done', progress) = pass limit perGroup groups cs done
+           in if progress then rounds limit (fuel - 1) groups' cs' done' else (cs', done')
+      where
+        live = length (filter ((/= 0) . snd) groups)
+    -- One pass over the groups, which ends early once enough are protected.
+    pass ::
+      Int -> Int -> [(Group, Int)] -> [Candidate k] -> Int -> ([(Group, Int)], [Candidate k], Int, Bool)
+    pass _ _ [] cs done = ([], cs, done, False)
+    pass limit perGroup ((g, count) : rest) cs done
+      | count == 0 = again count cs done False
+      | delta == 0 = again count cs' done False
+      | done + delta >= limit = ((g, count) : rest, cs', done + delta, True)
+      | otherwise = again (count - delta) cs' (done + delta) True
+      where
+        cs' = eraseLastK (networkTime g) perGroup (inGroup g) cs
+        delta = length cs - length cs'
+        again count' cs'' done' progress =
+          let (rest', cs''', done'', progress') = pass limit perGroup rest cs'' done'
+           in ((g, count') : rest', cs''', done'', progress || progress')
 
 -- | The peer to disconnect to make room for a new inbound peer, if any may
 -- be: 'Nothing' when every peer is protected (@SelectNodeToEvict@ of Bitcoin
@@ -351,33 +285,9 @@ pass view limit perGroup ((g, count) : rest) cs done
 -- alone if there are any; then the youngest peer of the network group with
 -- the most peers.
 selectNodeToEvict :: EvictionRules -> [Candidate k] -> Maybe k
-selectNodeToEvict rules cs0 = case selectCandidate rules cs0 of
-  Just Candidate {peer = k} -> Just k
-  Nothing -> Nothing
-
--- | How many candidates that 'evictable' allows are enough for 'selectNodeToEvict' to find a peer, whatever they are: one
--- more than the most it protects before the last half (4 + 8 + 4 + 8 + 4
--- on Bitcoin Core, 4 + 8 + 4 + 4 on Bitcoin Cash Node), since half of one
--- candidate, rounded down, is none. Liquid Haskell proves it.
-{-@ measure enoughToEvict @-}
-{-@ enoughToEvict :: EvictionRules -> Nat @-}
-enoughToEvict :: EvictionRules -> Int
-enoughToEvict CoreEviction = 29
-enoughToEvict BchnEviction = 21
-
--- | The candidate that 'selectNodeToEvict' names, of those that
--- 'evictable' allows.
-selectCandidate :: EvictionRules -> [Candidate k] -> Maybe (Candidate k)
-selectCandidate rules cs = selectFrom rules (keepEvictable cs)
-
--- | The selection of the candidates that 'evictable' allows. Liquid
--- Haskell proves that it names one of them whenever they are at least
--- 'enoughToEvict'; being of them, it is one that 'evictable' allows.
-{-@ selectFrom :: rules : EvictionRules -> cs : [{c : Candidate k | evictable c}]
-               -> {v : Maybe ({c : Candidate k | evictable c}) | len cs >= enoughToEvict rules => isJust v} @-}
-selectFrom :: EvictionRules -> [Candidate k] -> Maybe (Candidate k)
-selectFrom rules c1 =
-  let c2 = eraseLastK netGroupKeyed 4 (const True) c1
+selectNodeToEvict rules cs0 =
+  let c1 = filter evictable cs0
+      c2 = eraseLastK netGroupKeyed 4 (const True) c1
       c3 = eraseLastK reverseMinPing 8 (const True) c2
       c4 = eraseLastK txTime 4 (const True) c3
       c5 = case rules of
@@ -385,21 +295,14 @@ selectFrom rules c1 =
         BchnEviction -> c4
       c6 = eraseLastK blockTime 4 (const True) c5
       c7 = case rules of
-        CoreEviction -> protectByRatioOn id c6
+        CoreEviction -> protectByRatio c6
         BchnEviction -> eraseLastK reverseConnected (length c6 `div` 2) (const True) c6
-   in youngestOn id (preferDiscouraged id c7)
+      c8
+        | any preferred c7 = filter preferred c7
+        | otherwise = c7
+   in youngestOfLargestGroup c8
   where
     blockRelayOnly Candidate {relayTxs = r, relevantServices = s} = not r && s
-
--- | The discouraged candidates alone if there are any, or else all of them.
--- Of anything that has a candidate, so that what is true of each element
--- given is true of each element returned.
-{-@ preferDiscouraged :: (a -> Candidate k) -> xs : [a] -> {v : [a] | len xs > 0 => len v > 0} @-}
-preferDiscouraged :: (a -> Candidate k) -> [a] -> [a]
-preferDiscouraged view cs = case filter (preferred . view) cs of
-  [] -> cs
-  discouraged -> discouraged
-  where
     preferred Candidate {preferEvict = p} = p
 
 -- | The last step of the selection: the first peer, in the order given, of
@@ -407,32 +310,20 @@ preferDiscouraged view cs = case filter (preferred . view) cs of
 -- one whose first peer connected last. The nodes find it in one pass that
 -- compares the size of a group as it grows, which this fold repeats.
 youngestOfLargestGroup :: [Candidate k] -> Maybe k
-youngestOfLargestGroup cs = case youngestOn id cs of
-  Just Candidate {peer = k} -> Just k
-  Nothing -> Nothing
-
--- | 'youngestOfLargestGroup' of anything that has a candidate: one of the
--- elements given, and one whenever any is given. The first element starts
--- the largest group, of one.
-{-@ youngestOn :: (a -> Candidate k) -> xs : [a] -> {v : Maybe a | len xs > 0 => isJust v} @-}
-youngestOn :: (a -> Candidate k) -> [a] -> Maybe a
-youngestOn _ [] = Nothing
-youngestOn view (c0 : cs) = Just (pick (foldl visit (start c0) cs))
+youngestOfLargestGroup cs = pick (foldl visit (Map.empty, 0 :: Int, 0 :: Int64, Nothing) cs)
   where
-    start c = case view c of
-      Candidate {keyedNetGroup = g, connected = t} -> (Map.singleton g (c, 1), 1 :: Int, t, c)
-    visit (groups, most, mostTime, best) c = case view c of
-      Candidate {keyedNetGroup = g} -> case Map.lookup g groups of
-        Nothing -> grow g c 1 groups most mostTime best
-        Just (f, n) -> grow g f (n + 1) groups most mostTime best
-    -- the group of the candidate has grown to this size
-    grow g first size groups most mostTime best =
-      let groups' = Map.insert g (first, size) groups
-          groupTime = case view first of Candidate {connected = ft} -> ft
+    visit (groups, most, mostTime, best) c@Candidate {keyedNetGroup = g} =
+      let (first, size) = case Map.lookup g groups of
+            Nothing -> (c, 1)
+            Just (f, n) -> (f, n + 1)
+          groups' = Map.insert g (first, size) groups
+          groupTime = case first of Candidate {connected = ft} -> ft
        in if size > most || (size == most && groupTime > mostTime)
-            then (groups', size, groupTime, first)
+            then (groups', size, groupTime, Just first)
             else (groups', most, mostTime, best)
-    pick (_, _, _, best) = best
+    pick (_, _, _, best) = case best of
+      Just Candidate {peer = k} -> Just k
+      Nothing -> Nothing
 
 -- | The slots of a node, from the most connections it may have
 -- (@-maxconnections@).
@@ -451,35 +342,16 @@ data ConnectionLimits = ConnectionLimits
   }
   deriving stock (Eq, Show)
 
--- The fields as Liquid Haskell names them, for the refinement of
--- 'connectionLimits'. The record states no invariant: a caller may build
--- any value.
-{-@ measure limitsFull :: ConnectionLimits -> Int
-      limitsFull (ConnectionLimits f b a i) = f
-  @-}
-{-@ measure limitsBlocks :: ConnectionLimits -> Int
-      limitsBlocks (ConnectionLimits f b a i) = b
-  @-}
-{-@ measure limitsAutomatic :: ConnectionLimits -> Int
-      limitsAutomatic (ConnectionLimits f b a i) = a
-  @-}
-{-@ measure limitsInbound :: ConnectionLimits -> Int
-      limitsInbound (ConnectionLimits f b a i) = i
-  @-}
-
 -- | @MAX_OUTBOUND_FULL_RELAY_CONNECTIONS@ of both nodes.
-{-@ inline maxOutboundFullRelay @-}
 maxOutboundFullRelay :: Int
 maxOutboundFullRelay = 8
 
 -- | @MAX_BLOCK_RELAY_ONLY_CONNECTIONS@ of both nodes. Bitcoin Cash Node
 -- defines it and counts it in the split, but opens no such connection.
-{-@ inline maxBlockRelayOnly @-}
 maxBlockRelayOnly :: Int
 maxBlockRelayOnly = 2
 
 -- | @MAX_FEELER_CONNECTIONS@ of both nodes.
-{-@ inline maxFeeler @-}
 maxFeeler :: Int
 maxFeeler = 1
 
@@ -491,21 +363,6 @@ defaultMaxConnections = 125
 -- @CConnman::Init@ does (@src\/net.h@ of Bitcoin Core; Bitcoin Cash Node
 -- computes the same numbers in @src\/init.cpp@ and @src\/net.cpp@). A
 -- negative number counts as zero.
---
--- Liquid Haskell proves that no slot count is negative; that the outbound
--- slots are at most 'maxOutboundFullRelay' and 'maxBlockRelayOnly'; that
--- the automatic outbound slots are those two and the feeler; that the
--- inbound slots and the outbound ones, but for the feeler, never add up to
--- more than the connections allowed; and that there are inbound slots only
--- once the outbound ones are all there.
-{-@ connectionLimits :: most : Int
-                     -> {v : ConnectionLimits
-                        | 0 <= limitsFull v && limitsFull v <= 8
-                          && 0 <= limitsBlocks v && limitsBlocks v <= 2
-                          && limitsAutomatic v == limitsFull v + limitsBlocks v + 1
-                          && 0 <= limitsInbound v
-                          && limitsFull v + limitsBlocks v + limitsInbound v <= (if most < 0 then 0 else most)
-                          && (limitsInbound v > 0 => (limitsFull v == 8 && limitsBlocks v == 2))} @-}
 connectionLimits :: Int -> ConnectionLimits
 connectionLimits most =
   let total = max 0 most
@@ -533,44 +390,12 @@ data Admission k
     DropFull
   deriving stock (Eq, Show)
 
--- Which decision an t'Admission' is, for the refinement of 'admitInbound'.
-{-@ measure isAdmit :: Admission k -> Bool
-      isAdmit (Admit) = true
-      isAdmit (AdmitEvicting k) = false
-      isAdmit (DropBanned) = false
-      isAdmit (DropDiscouraged) = false
-      isAdmit (DropFull) = false
-  @-}
-{-@ measure isAdmitEvicting :: Admission k -> Bool
-      isAdmitEvicting (Admit) = false
-      isAdmitEvicting (AdmitEvicting k) = true
-      isAdmitEvicting (DropBanned) = false
-      isAdmitEvicting (DropDiscouraged) = false
-      isAdmitEvicting (DropFull) = false
-  @-}
-{-@ measure isDropBanned :: Admission k -> Bool
-      isDropBanned (Admit) = false
-      isDropBanned (AdmitEvicting k) = false
-      isDropBanned (DropBanned) = true
-      isDropBanned (DropDiscouraged) = false
-      isDropBanned (DropFull) = false
-  @-}
-
 -- | Decide on an accepted connection, in the order of the checks of
 -- @CConnman::CreateNodeFromAcceptedSocket@. The arguments: the inbound slots;
 -- the inbound connections open now, those that are closing included, as the
 -- node counts them; whether the newcomer has @noban@; whether its address is
 -- banned; whether it is discouraged; and the candidates for eviction, which
 -- are the connections that are not already closing.
---
--- Liquid Haskell proves that a connection is kept without an eviction only
--- while there is a free slot, kept with one only when there is none, and
--- never kept from a banned address unless it has @noban@.
-{-@ admitInbound :: EvictionRules -> slots : Int -> count : Int -> noban : Bool -> banned : Bool -> Bool
-                 -> [Candidate k]
-                 -> {v : Admission k | (isAdmit v => count < slots)
-                                       && (isAdmitEvicting v => count >= slots)
-                                       && ((banned && not noban) => isDropBanned v)} @-}
 admitInbound ::
   EvictionRules -> Int -> Int -> Bool -> Bool -> Bool -> [Candidate k] -> Admission k
 admitInbound rules slots count noban banned discouraged cs

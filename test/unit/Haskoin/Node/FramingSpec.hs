@@ -3,9 +3,8 @@
 -- @frameConduit@): a payload too large is refused from its header alone.
 --
 -- The connections that the node opens read their messages with another
--- conduit, which "Haskoin.Node.PeerSpec" tests in the same way. Neither can
--- be checked by Liquid Haskell, which does not see the order of effects in
--- a conduit; @docs\/liquid-haskell.md@ lists this test in its place.
+-- conduit, which "Haskoin.Node.PeerSpec" tests in the same way.
+-- @docs\/invariants.md@ lists this test with the invariant it stands for.
 module Haskoin.Node.FramingSpec (spec) where
 
 import Control.Concurrent.STM
