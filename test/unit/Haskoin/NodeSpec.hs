@@ -498,6 +498,7 @@ withTestNodeOpts opts net str f =
           permissions = mempty,
           listen = [],
           maxInbound = 0,
+          v2Transport = False,
           application = noApplication net
         }
     anywhere = inetHostAddress 0 0

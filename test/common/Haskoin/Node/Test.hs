@@ -437,6 +437,7 @@ withTestNode net peers connect modify f =
                     permissions = mempty,
                     listen = [],
                     maxInbound = 0,
+                    v2Transport = False,
                     application = noApplication net
                   }
           withNode (modify cfg) $ \n ->

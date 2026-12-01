@@ -169,6 +169,9 @@ data Backend = Backend
     -- | 'Haskoin.Node.Chain.chainNewHeadersSync': a low-work sync of a
     -- chain that starts after this header
     newLowWork :: BlockNode -> IO (Maybe HeadersSyncState),
+    -- | the connections may be encrypted (BIP 324, "Haskoin.Node.Transport"):
+    -- the machine of Bitcoin Core offers @NODE_P2P_V2@
+    encrypted :: !Bool,
     -- | the application, for the node of the network
     application :: !ApplicationFor,
     -- | whether a nonce is that of a version that this node sent on a
@@ -355,17 +358,13 @@ openSession b role addrNet local opened seed = case P.machine b.net of
           seed = seed
         }
     -- The options of this node: its own name, the services that the
-    -- application serves, and no encrypted transport, which it does not
-    -- speak.
+    -- application serves, and the encrypted transport when the node speaks
+    -- it ("Haskoin.Node.Transport", which runs in front of the machine).
     ours :: P.Machine n -> P.Machine n
     ours m = case m of
       P.BitcoinCore o ->
-        P.BitcoinCore
-          o
-            { CS.userAgent = b.net.userAgent,
-              CS.v2Transport = False,
-              CS.services = Just (served m (CS.localServices o {CS.v2Transport = False}))
-            }
+        let o' = o {CS.userAgent = b.net.userAgent, CS.v2Transport = b.encrypted}
+         in P.BitcoinCore o' {CS.services = Just (served m (CS.localServices o'))}
       P.BitcoinCashNode o ->
         P.BitcoinCashNode
           o
@@ -378,7 +377,7 @@ openSession b role addrNet local opened seed = case P.machine b.net of
     served :: P.Machine n -> Word64 -> Word64
     served m w = case b.application of
       ApplicationFor f -> (w .&. complement serving) .|. servedServices (f m)
-    serving = nodeNetwork .|. nodeNetworkLimited .|. nodeWitness .|. nodeBloom .|. nodeCompactFilters .|. nodeP2PV2
+    serving = nodeNetwork .|. nodeNetworkLimited .|. nodeWitness .|. nodeBloom .|. nodeCompactFilters
 
 -- | SEAM: on a connection that this node opened, the headers are synced by
 -- "Haskoin.Node.Chain", by the rules of the reference node

@@ -15,6 +15,12 @@ and `application = noApplication net` give the node of 2.8.0.
 network and what it does not.
 
 ### Added
+- **Encrypted transport (BIP 324)** on Bitcoin, with `v2Transport` of
+  `NodeConfig`: `Haskoin.Node.Transport.v2Connection` puts the transport of
+  haskoin-core in front of a connection, as initiator (tried first, with a
+  fall back to the first transport for an address that hangs up on the key)
+  and as responder (a peer of the first transport is detected); the node
+  then offers `NODE_P2P_V2`. Bitcoin Core says `v2` for both directions.
 - **Invariants by type and property** ([docs/invariants.md](docs/invariants.md)):
   the peer evicted is an `Evictable` (`toEvictable`, `selectCandidate`),
   `ConnectionLimits` can only come from `connectionLimits`, a short id is a

@@ -186,6 +186,8 @@ import Haskoin.Node.PeerMgr.AddrMan
 import Haskoin.Node.PeerMgr.Addresses
 import Haskoin.Node.PeerMgr.Handshake
 import Haskoin.Node.PeerMgr.Lifecycle
+import Haskoin.Node.Transport (v2Connection)
+import Haskoin.Network.Transport qualified as T
 import NQE
 import Network.Socket (SockAddr (..))
 import System.Random (randomIO, randomRIO)
@@ -244,6 +246,9 @@ data PeerMgrConfig = PeerMgrConfig
     -- itself, whatever is given here. With 'Nothing' no machine runs, and a
     -- peer that connects gets the handshake and the pings only.
     backend :: !(Maybe Backend),
+    -- | the encrypted transport of BIP 324 on the connections, both ways
+    -- ("Haskoin.Node.Transport"); for Bitcoin only
+    v2Transport :: !Bool,
     -- | where the list of banned hosts is kept between runs
     bans :: !BanStore,
     -- | where the address manager is kept between runs
@@ -312,7 +317,10 @@ data PeerMgr = PeerMgr
     -- when the inbound slots are nearly full and evicted first
     discouraged :: !(TVar (Set HostKey)),
     -- | the hosts that a machine said to ban, and until when
-    banned :: !(TVar (Map HostKey UTCTime))
+    banned :: !(TVar (Map HostKey UTCTime)),
+    -- | the addresses that hung up on the key of the encrypted transport,
+    -- which the node connects to with the first transport
+    v1Only :: !(TVar (Set SockAddr))
   }
 
 -- | The host of an address, without its port. A Unix socket has none, and
@@ -469,6 +477,7 @@ withPeerMgr cfg action = do
     savedAnchors <- cfg.addrStore.loadAnchors
     started <- nowMicros
     book <- newAddrBook cfg.net started savedPeers savedAnchors
+    v1Only <- newTVarIO Set.empty
     let mgr =
           PeerMgr
             { config = cfg,
@@ -483,7 +492,8 @@ withPeerMgr cfg action = do
               groupKey = groupKey,
               counter = counter,
               discouraged = discouraged,
-              banned = banned
+              banned = banned,
+              v1Only = v1Only
             }
     withAsync (peerManager mgr inbox) $ \a ->
       withConnectLoop mgr (withListeners mgr (link a >> action mgr)) `finally` saveBook mgr
@@ -871,7 +881,15 @@ connectPeer mgr sa kind = do
         forM_ kind $ \(_, countFailure) ->
           forM_ (toService sa) $ \s -> attempted mgr.book (t `div` 1000000) s countFailure
         let granted = if configured then mgr.config.permissions else mempty
-        (p, nonce) <- launchPeer mgr sa False configured (fst <$> kind) granted (mgr.config.connect sa)
+        plain <- Set.member sa <$> readTVarIO mgr.v1Only
+        let conn
+              | mgr.config.v2Transport && not plain =
+                  v2Connection mgr.config.net T.Initiator fallBack (mgr.config.connect sa)
+              | otherwise = mgr.config.connect sa
+            fallBack = do
+              logDebug mgr.config.logger ("Peer " <> cs (show sa) <> " speaks the first transport only")
+              atomically (modifyTVar' mgr.v1Only (Set.insert sa))
+        (p, nonce) <- launchPeer mgr sa False configured (fst <$> kind) granted conn
         -- a protocol machine sends its version by itself
         unless p.driven $ do
           ver <- ourVersion mgr sa nonce
@@ -1109,7 +1127,10 @@ acceptPeer mgr sa conn = do
   where
     keep = do
       logDebug mgr.config.logger ("Connection from " <> cs (show sa) <> " accepted")
-      void (launchPeer mgr sa True False Nothing mempty conn)
+      let conn'
+            | mgr.config.v2Transport = v2Connection mgr.config.net T.Responder (return ()) conn
+            | otherwise = conn
+      void (launchPeer mgr sa True False Nothing mempty conn')
 
 -- | Whether a connection was told to close.
 isLeaving :: PeerState -> Bool

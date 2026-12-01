@@ -96,6 +96,32 @@ regtests = forM_ [BitcoinCore, BitcoinCashNode] $ \impl -> do
   describe (implName impl <> ", one peer") (peerTests impl)
   describe (implName impl <> ", connecting to this node") (listenTests impl)
   describe (implName impl <> ", header sync") (headerSyncTests impl)
+  when (impl == BitcoinCore) $
+    describe (implName impl <> ", encrypted transport") transportTests
+
+-- | The encrypted transport of BIP 324 against Bitcoin Core, both ways
+-- ("Haskoin.Node.Transport"): Bitcoin Core says @v2@ for the connection in
+-- @getpeerinfo@.
+transportTests :: Spec
+transportTests = do
+  let v2 info = "\"transport_protocol_type\": \"v2\"" `isInfixOf` info
+  it "speaks it on a connection that it opens" $ withMinedNode BitcoinCore 3 $ \c -> do
+    addr <- hostAddress c 0
+    withTestNode net [addr] withConnection ((\x -> x {NC.v2Transport = True}) . setTimeout 600) $ \t -> do
+      _ <- waitForTip c 0 t
+      info <- peerInfo c 0
+      info `shouldSatisfy` v2
+      misbehaviourLogged c 0 `shouldReturn` False
+  it "speaks it on a connection that Bitcoin Core opens" $ withMinedNode BitcoinCore 3 $ \c -> do
+    listener <- inboundListener c 0
+    let cfg x = x {NC.listen = [listener], NC.maxInbound = 8, NC.v2Transport = True}
+    withTestNode net [] withConnection (cfg . setTimeout 600) $ \t -> do
+      void $ cli c 0 ["addnode", inboundAddress 0, "onetry"]
+      _ <- waitForPeer t
+      eventually 30 "a v2 connection in getpeerinfo" (v2 <$> peerInfo c 0)
+      misbehaviourLogged c 0 `shouldReturn` False
+  where
+    net = implNet BitcoinCore
 
 -- | The node under test with a listener that the nodes of the pod can
 -- connect to, and no peer of its own.

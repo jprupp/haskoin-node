@@ -248,6 +248,12 @@ data NodeConfig = NodeConfig
     -- to the 'maxPeers' that it connects to; see "Haskoin.Node.Eviction"
     -- for what happens when they are all taken
     maxInbound :: !Int,
+    -- | on Bitcoin, the encrypted transport of BIP 324 (@-v2transport@ of
+    -- Bitcoin Core, on by default there): tried first on the connections
+    -- that the node opens, detected on those that peers open, and
+    -- @NODE_P2P_V2@ in the services ("Haskoin.Node.Transport"). Bitcoin
+    -- Cash has no such transport, and ignores it.
+    v2Transport :: !Bool,
     -- | what the node asks of the program that uses it, to serve its peers
     -- as a full node does ("Haskoin.Node.Application"); 'noApplication' for
     -- a node that serves nothing
@@ -468,6 +474,8 @@ withNode cfg action =
                   link a2
                   action Node {peerMgr = peerMgr, chain = chain}
   where
+    -- the encrypted transport exists on Bitcoin only
+    encrypted = cfg.v2Transport && cfg.net.chain == Bitcoin
     applicationTip = case (P.machine cfg.net, cfg.application) of
       (P.SomeMachine m, ApplicationFor f) -> (f m).tip
     chainConfig pub =
@@ -496,6 +504,7 @@ withNode cfg action =
           permissions = cfg.permissions,
           listen = cfg.listen,
           maxInbound = cfg.maxInbound,
+          v2Transport = encrypted,
           bans =
             let store = ChainDB {db = cfg.db, cf = cfg.cf}
              in BanStore {load = loadBans store, save = saveBans store},
@@ -518,6 +527,7 @@ withNode cfg action =
                   checkHeaders = chainCheckHeaders chain,
                   commitHeaders = chainCommitHeaders chain,
                   newLowWork = chainNewHeadersSync chain,
+                  encrypted = encrypted,
                   application = cfg.application,
                   -- the peer manager answers these two
                   ownNonce = const (return False),

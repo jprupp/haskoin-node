@@ -129,8 +129,7 @@ a full node.
   next to the node, and fetches only from the connections that the node
   opened.
   [docs/full-peer.md](docs/full-peer.md) has the whole list.
-- No Bloom filters (BIP-37), compact block filters (BIP-157) or encrypted
-  transport (BIP-324).
+- No Bloom filters (BIP-37) or compact block filters (BIP-157).
 
 ## Installation
 
@@ -265,6 +264,7 @@ main =
                     permissions = mempty,
                     listen = [],
                     maxInbound = 0,
+                    v2Transport = True,
                     application = noApplication btc
                   }
           withNode cfg $ \_node -> forever $
@@ -795,6 +795,7 @@ is safe and polite, and the limits of each mode.
 | `logger`      | Where to log; see `withLogger`                                            |
 | `listen`      | Where to accept connections from other nodes: a `Listener` for each address, as `listenOn` makes; none, and the node accepts no connection |
 | `maxInbound`  | Inbound slots, next to `maxPeers`; when they are full a new peer evicts one or is turned away; see [Accepting connections](#accepting-connections) |
+| `v2Transport` | On Bitcoin, the encrypted transport of BIP 324 both ways, tried first on the connections the node opens, with `NODE_P2P_V2` in its services; ignored on Bitcoin Cash |
 | `application` | What the node asks of the program to serve its peers; `noApplication net` to serve nothing; see [Serving peers](#serving-peers) |
 | `permissions` | Permissions that the nodes of `peers` grant this node with `-whitelist` or `-whitebind`, for each node, such as `grants (Set.singleton PermMempool)`; see [What a peer allows](#what-a-peer-allows) |
 
@@ -838,6 +839,7 @@ Every module is exposed and can be imported on its own:
 | `Haskoin.Node.Chain.Receive`     | What the node does with a `headers` message, by the rules of the reference node |
 | `Haskoin.Node.Chain.Finalization` | The automatic finalization of Bitcoin Cash Node           |
 | `Haskoin.Node.Address`           | Parsing peer addresses, network groups, opening and accepting connections |
+| `Haskoin.Node.Transport`         | The encrypted transport of BIP 324 in front of a connection  |
 | `Haskoin.Node.Application`       | Everything the node asks of the program that uses it, in one record |
 | `Haskoin.Node.Application.Memory` | An application in memory, for tests                        |
 | `Haskoin.Node.Driver`            | Runs the protocol machine of the reference node as this node, on one connection |

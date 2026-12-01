@@ -134,12 +134,12 @@ memory behind it:
   the machine of Bitcoin Cash Node leaves the choice of the peer to the block
   download. Until the node has one, an application fetches what is past
   that.
-- **No encrypted transport (BIP 324).** Bitcoin Core tries it first on the
-  connections it opens: the node sees bytes that are no message, closes, and
-  Bitcoin Core connects again with the old transport. The log of the node
-  shows that first connection as an invalid message header. The node knows a connection as two
-  streams of bytes; a transport is something that turns one such pair into
-  another, in front of a `Listener` or of `connect`.
+- **The encrypted transport (BIP 324) is not authenticated by anything
+  more than the reference node does.** With `v2Transport` on Bitcoin the
+  node runs the transport of haskoin-core in front of each connection
+  (`Haskoin.Node.Transport`); an address that hangs up on its key is
+  connected to with the first transport afterwards, on the next attempt
+  rather than at once as Bitcoin Core does.
 - **No Bloom filters and no compact block filters**: the node does not offer
   them.
 - **No refinement types yet.** Nothing of the node is checked by Liquid

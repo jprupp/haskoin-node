@@ -212,6 +212,42 @@ spec = do
             pingPeer 10 pa `shouldReturn` True
             pingPeer 10 pb `shouldReturn` True
 
+    it "speaks the encrypted transport with another node that does, through a Unix socket" $
+      withSystemTempDirectory "haskoin-node-listen-" $ \dir -> do
+        let path = dir </> "node.sock"
+            listening c =
+              c
+                { NC.listen = [listenOn (SockAddrUnix path)],
+                  NC.maxInbound = 4,
+                  NC.application = serving,
+                  NC.v2Transport = True
+                }
+        withTestNode net [] withConnection listening $ \a ->
+          withTestNode net ["unix:" <> path] withConnection (\c -> c {NC.v2Transport = True}) $ \b -> do
+            pa <- waitForPeer a
+            pb <- waitForPeer b
+            pingPeer 10 pa `shouldReturn` True
+            pingPeer 10 pb `shouldReturn` True
+
+    it "falls back to the first transport with a node that speaks only it" $
+      withSystemTempDirectory "haskoin-node-listen-" $ \dir -> do
+        let path = dir </> "node.sock"
+            listening c =
+              c
+                { NC.listen = [listenOn (SockAddrUnix path)],
+                  NC.maxInbound = 4,
+                  NC.application = serving
+                }
+        withTestNode net [] withConnection listening $ \a ->
+          withTestNode net ["unix:" <> path] withConnection (\c -> c {NC.v2Transport = True}) $ \b -> do
+            -- the first connection carries the key, which the listener
+            -- takes for a bad message header; the next one is of the first
+            -- transport
+            pa <- waitForPeer a
+            pb <- waitForPeer b
+            pingPeer 10 pa `shouldReturn` True
+            pingPeer 10 pb `shouldReturn` True
+
     it "drops a connection of the node to itself" $
       withSystemTempDirectory "haskoin-node-listen-" $ \dir -> do
         let path = dir </> "node.sock"
