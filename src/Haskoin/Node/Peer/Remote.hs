@@ -422,16 +422,19 @@ judgementText = \case
 -- | The environment of the machine, from what this node knows. The node is
 -- out of initial block download, its tip is this node's best header, and it
 -- has the data of every block that it is asked for. A block that this node
--- knows has its height and time; another one is taken to be at the tip. The
--- content of a block is never needed to judge a request for it, so the
--- genesis block stands in for every block.
+-- knows has its height and time; another one is taken to be at the tip. A
+-- request for a block is judged by its kind, not by the content of the
+-- block, but for one thing: the positions of a @getblocktxn@ must be inside
+-- the block (@SendBlockTransactions@). So every block is taken to be the
+-- genesis block with its coinbase repeated, more times than a position of
+-- a compact block can say, built lazily as far as the judgement looks.
 factsEnv :: Network -> Facts -> P.Env n
 factsEnv net facts =
   (P.defaultEnv tip (genesisBlock net) facts.now)
     { P.initialBlockDownload = False,
       P.lookupBlock = Just . lookupInfo,
       P.headerOf = \h -> (.header) <$> Map.lookup h facts.known,
-      P.blockData = const (Just (genesisBlock net)),
+      P.blockData = const (Just standIn),
       P.blockAtHeight = \n ->
         if n == facts.best.height
           then Just tip
@@ -449,6 +452,8 @@ factsEnv net facts =
           time = n.header.timestamp
         }
     tip = info facts.best
+    genesis = genesisBlock net
+    standIn = genesis {txs = concat (replicate 65536 genesis.txs)}
     lookupInfo h = maybe (tip {P.hash = h} :: P.BlockInfo) info (Map.lookup h facts.known)
     atHeight n = case filter ((== n) . (.height)) (Map.elems facts.known) of
       x : _ -> Just x
