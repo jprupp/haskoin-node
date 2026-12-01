@@ -120,6 +120,9 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- The regtest job of CI runs on Ubuntu 26.04, whose libsecp256k1 has the
+  ElligatorSwift module that encrypted transport (BIP 324) needs; 24.04 ships
+  0.2.0 without it.
 - **What the node sends is what the reference node sends.** Its version is
   that of the reference node (70016 on Bitcoin), with the service bits of
   the application; it negotiates `wtxidrelay`, `sendaddrv2` and `sendcmpct`,

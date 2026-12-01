@@ -24,7 +24,7 @@ jobs:
 
   regtest:
     name: Regtest against Bitcoin Core and Bitcoin Cash Node
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
