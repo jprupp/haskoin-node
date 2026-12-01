@@ -111,7 +111,7 @@ module Haskoin.Node.PeerMgr
     DisconnectReason (..),
     PeerMgr,
     peerMgrEvents,
-    peerMgrSetFetching,
+    peerMgrSetBlockSink,
     withPeerMgr,
     peerMgrBest,
     peerMgrVersion,
@@ -177,7 +177,6 @@ import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node.Eviction
 import Haskoin.Network.AddrMan.Address qualified as AA
 import Haskoin.Network.AddrMan.Outbound qualified as AO
-import Haskoin.Node.Driver (setFetching)
 import Haskoin.Node.Logger
 import Haskoin.Node.Loop (labelled, loopForever)
 import Haskoin.Node.Peer
@@ -320,7 +319,10 @@ data PeerMgr = PeerMgr
     banned :: !(TVar (Map HostKey UTCTime)),
     -- | the addresses that hung up on the key of the encrypted transport,
     -- which the node connects to with the first transport
-    v1Only :: !(TVar (Set SockAddr))
+    v1Only :: !(TVar (Set SockAddr)),
+    -- | the sink of the block download while it runs, given to every
+    -- connection that a machine runs ('peerMgrSetBlockSink')
+    blockSink :: !(TVar (Maybe BlockSink))
   }
 
 -- | The host of an address, without its port. A Unix socket has none, and
@@ -478,6 +480,7 @@ withPeerMgr cfg action = do
     started <- nowMicros
     book <- newAddrBook cfg.net started savedPeers savedAnchors
     v1Only <- newTVarIO Set.empty
+    blockSink <- newTVarIO Nothing
     let mgr =
           PeerMgr
             { config = cfg,
@@ -493,7 +496,8 @@ withPeerMgr cfg action = do
               counter = counter,
               discouraged = discouraged,
               banned = banned,
-              v1Only = v1Only
+              v1Only = v1Only,
+              blockSink = blockSink
             }
     withAsync (labelled "peer manager" (peerManager mgr inbox)) $ \a ->
       withConnectLoop mgr (withListeners mgr (link a >> action mgr)) `finally` saveBook mgr
@@ -947,7 +951,8 @@ launchPeer mgr sa inbound configured kind granted conn = do
             role = roleOf inbound configured kind,
             peerNetwork = addrNet,
             peerIsLocal = local,
-            report = \q r -> PeerReport q r `send` mgr.mailbox
+            report = \q r -> PeerReport q r `send` mgr.mailbox,
+            sink = mgr.blockSink
           }
       pc = pc0 {drive = driven <$> mgr.config.backend}
   (inbox, mailbox) <- newMailbox
@@ -1218,17 +1223,20 @@ getPeers mgr = filter (isOnline . (.state)) <$> readTVarIO mgr.peers
 -- | The publisher of the events of every peer, before the router of
 -- "Haskoin.Node" orders them: a subscriber gets each message from the
 -- thread that read it, in the order of each peer, but may see messages of a
--- peer before its 'PeerConnected'. The block downloader reads blocks here,
--- so that they reach the application without passing through one thread.
+-- peer before its 'PeerConnected', and the headers of a peer before the
+-- chain has them. The messages that a 'BlockSink' takes are not published.
 peerMgrEvents :: PeerMgr -> Publisher PeerEvent
 peerMgrEvents mgr = mgr.config.pub
 
--- | Say whether the block download ("Haskoin.Node.Download") runs: while
--- it does, the blocks of the connections that the node opened go to it and
--- not to the protocol machines of those connections
--- ('Haskoin.Node.Driver.forMachine').
-peerMgrSetFetching :: PeerMgr -> Bool -> IO ()
-peerMgrSetFetching mgr running = forM_ mgr.config.backend $ \b -> setFetching b.shared running
+-- | Give, or take away, the sink of the block download
+-- ("Haskoin.Node.Download"). While there is one, the blocks, compact blocks
+-- and block transactions of the connections that the node opened go to it,
+-- from the thread that reads each connection, and not to their protocol
+-- machines ('Haskoin.Node.Driver.forMachine'), the publisher of the peers
+-- or the router of the node. A transaction, so that the download can take
+-- its sink away and hand back what it had not handled in one step.
+peerMgrSetBlockSink :: PeerMgr -> Maybe BlockSink -> STM ()
+peerMgrSetBlockSink mgr = writeTVar mgr.blockSink
 
 -- | Information about a connection, or 'Nothing' if the peer manager does not
 -- know it. The peer may still be in the handshake, or being disconnected;

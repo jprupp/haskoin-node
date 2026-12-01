@@ -92,6 +92,8 @@ module Haskoin.Node.Peer
     Notice (..),
     Report (..),
     Role (..),
+    BlockSink,
+    forDownload,
     Backend (..),
     peer,
     newPeer,
@@ -474,7 +476,10 @@ data Drive = Drive
     peerNetwork :: !AddressNetwork,
     peerIsLocal :: !Bool,
     -- | what the machine tells the peer manager
-    report :: Peer -> Report -> IO ()
+    report :: Peer -> Report -> IO (),
+    -- | the sink of the block download while it runs, the same for every
+    -- connection ('BlockSink')
+    sink :: !(TVar (Maybe BlockSink))
   }
 
 -- | What the loop of a driven connection waits for.
@@ -488,8 +493,9 @@ data Arrival
 
 -- | What the reader makes of the bytes of the peer.
 data Framed
-  = -- | a message
-    Good !Message
+  = -- | a message, and its payload as it came: the bytes of a block, which
+    -- the block download hands to the application as they are
+    Good !Message !ByteString
   | -- | bytes that are no message, for the machine to judge, and the
     -- exception that ends the connection after it has, when the stream
     -- cannot be read any further
@@ -503,7 +509,10 @@ data Framed
 -- reference nodes, gives each to the machine ('advance'), writes what the
 -- machine sends, and tells the peer manager what it reports. A message of
 -- the peer is published as a 'PeerMessage' after the machine has answered
--- it, under the same allowance as on any connection.
+-- it, under the same allowance as on any connection, except the blocks of a
+-- connection that this node opened while the block download runs: those
+-- go to its sink ('BlockSink'), with their payload, under the same
+-- allowance, and are not published.
 drivenSession :: PeerConfig -> Peer -> Inbox PeerMessage -> Drive -> Conduits -> IO ()
 drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
   frames <- newTBQueueIO 4
@@ -533,10 +542,11 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
               label <> " not sending cmd " <> cs (show (msgType m)) <> ": " <> judgementText j
             loop s clock
           FromNode (Tell n) -> feed s [InNotice n] >>= mapM_ (`loop` clock)
-          FromPeer (Good m) -> do
-            fetching <- liftIO (isFetching d.backend.shared)
+          FromPeer (Good m payload) -> do
+            -- the block download runs while it has a sink here
+            fetching <- isJust <$> liftIO (readTVarIO d.sink)
             s' <- feed s (maybe [] (pure . InMessage) (forMachine d.role fetching m))
-            liftIO (announce m)
+            liftIO (deliver m payload)
             mapM_ (`loop` clock) s'
           FromPeer (Bad e fatal) -> do
             s' <- feed s [InFrame e]
@@ -564,16 +574,28 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
           forM_ step.notes $ \why -> logDebug logger (label <> " dropped: " <> why)
           mapM_ (d.report p) step.reports
         if step.done then return Nothing else feed s' (step.more <> is)
-      announce m = do
-        atomically $ do
+      -- A message counts against the allowance, then goes to its one
+      -- consumer: the block download, through its sink, for the blocks of a
+      -- connection that the node opened while it runs; the publisher, and
+      -- the router of the node after it, for the rest. The sink is read in
+      -- the transaction that counts the message, so the download, which
+      -- takes its sink away in one transaction too, never leaves a message
+      -- without a consumer.
+      deliver m payload = do
+        sunk <- atomically $ do
           n <- readTVar p.pending
           check (n < maxPendingMessages)
           writeTVar p.pending (n + 1)
           case m of
-            MVersion v -> modifyTVar' p.remote (learnVersion v)
-            MPong (Pong k) -> modifyTVar' p.owed (\o -> if o == Just k then Nothing else o)
-            _ -> return ()
-        publish (PeerMessage p m) pub
+            MVersion v -> modifyTVar' p.remote (learnVersion v) >> return False
+            MPong (Pong k) -> modifyTVar' p.owed (\o -> if o == Just k then Nothing else o) >> return False
+            _
+              | d.role /= RoleInbound && forDownload m ->
+                  readTVar d.sink >>= \case
+                    Just f -> f p m payload >> return True
+                    Nothing -> return False
+              | otherwise -> return False
+        unless sunk $ publish (PeerMessage p m) pub
       fail' e = do
         logWarn logger (label <> ": " <> cs (show e))
         throwIO e
@@ -585,6 +607,26 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
       `finally` closeSession d.backend d.key
   where
     tickMicros = 100000
+
+-- | The messages that the block download takes from a connection that the
+-- node opened while it runs: blocks, compact blocks and their
+-- transactions. Everything else goes to the router, @notfound@ too: it is
+-- small, and the router keeps it in the order of the other messages.
+forDownload :: Message -> Bool
+forDownload = \case
+  MBlock _ -> True
+  MCompactBlock _ -> True
+  MBlockTxn _ -> True
+  _ -> False
+
+-- | Where the block download takes the messages of 'forDownload', in the
+-- transaction of the thread of the connection that counted them against
+-- the allowance of the peer ('maxPendingMessages'): the peer, the message,
+-- and its payload as it came. The download gives the allowance back
+-- ('peerMessageDoneSTM') when it has handled the message, as the router
+-- does for the others. It must not wait for anything else: the thread that
+-- reads the peer waits for it.
+type BlockSink = Peer -> Message -> ByteString -> STM ()
 
 -- | The bytes of a message from its command and the bytes of its payload.
 framePayload :: Network -> MessageCommand -> ByteString -> ByteString
@@ -612,14 +654,16 @@ frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
         payload <- B.concat <$> takePieces (fromIntegral len)
         if checkSum32 payload /= chk
           then yield (Bad (P.BadChecksum name) Nothing)
-          else case runGet (getMessage net) (hdr <> payload) of
+          -- the payload alone: its checksum is checked, and a block read
+          -- from it shares its bytes, which are kept with it
+          else case decodePayload net cmd payload of
             -- A payload that does not parse is given to the machine, which
             -- drops it as both reference nodes do (they catch the error of
             -- the read and go on), and punishes what its node punishes,
             -- such as a list over its limit, from the bytes. The
             -- connection stays open unless the machine closes it.
             Left e -> case oversized net cmd payload of
-              Just m -> yield (Good m)
+              Just m -> yield (Good m payload)
               Nothing -> do
                 liftIO . logDebug logger $
                   label <> ": payload of " <> cs name <> " not parsed: " <> cs (takeWhile (/= '\n') e)
@@ -631,7 +675,7 @@ frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
                   forM_ (blockMutation (witnessCheck net parent) b) $
                     bad . MutatedBlock (headerHash b.header)
                 _ -> return ()
-              yield (Good m)
+              yield (Good m payload)
   where
     takePieces n = do
       pieces <- takeCE n .| sinkList

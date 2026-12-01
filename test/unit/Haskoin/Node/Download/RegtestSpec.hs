@@ -10,6 +10,7 @@ module Haskoin.Node.Download.RegtestSpec (spec) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM
 import Control.Monad (forM_, forever, replicateM_, void, when)
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as C8
 import Data.Char (isHexDigit, isSpace)
@@ -19,6 +20,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Serialize (encode)
 import Data.String (fromString)
 import Data.Text qualified as T
+import Debug.Trace (traceMarkerIO)
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Haskoin
 import Haskoin.Node
@@ -125,7 +127,7 @@ downloadTests impl = do
       addrs <- mapM (hostAddress c) [0, 1, 2]
       stored <- newTVarIO Map.empty
       twice <- newTVarIO (0 :: Int)
-      let keep ht b = do
+      let keep ht b _ = do
             -- slow enough that the nodes can be stopped during the download
             threadDelay 3000
             atomically $ do
@@ -193,7 +195,7 @@ downloadTests impl = do
         addrs <- mapM (hostAddress c) [0]
         mem <- newMemory net
         let prm = params net
-        withDownloadNode net addrs (memoryApplication mem) (\_ _ -> return ()) prm Tip $ \t dl -> do
+        withDownloadNode net addrs (memoryApplication mem) (\_ _ _ -> return ()) prm Tip $ \t dl -> do
           tip0 <- fromString . trim <$> cli c 0 ["getbestblockhash"]
           waitUntil 60 "the chain in the application" ((== tip0) <$> memoryTip mem)
           chainGetBlock t.node.chain tip0 >>= mapM_ (nodeNewTip t.node . pure . (.header))
@@ -250,7 +252,7 @@ interopTests impl = do
                     events = pub,
                     net = net,
                     application = memoryApplication mem,
-                    store = \_ _ -> return (),
+                    store = \_ _ _ -> return (),
                     workers = 0,
                     downloadParams = params net,
                     startMode = Tip,
@@ -320,13 +322,16 @@ measureTests impl = do
       withBulkNodes impl file height most $ \addrs ->
         forM_ [1 .. most] $ \k -> do
           mem <- newMemory net
-          withDownloadNode net (take k addrs) (memoryApplication mem) (\_ _ -> return ()) (params net) Bulk $
+          withDownloadNode net (take k addrs) (memoryApplication mem) (\_ _ _ -> return ()) (params net) Bulk $
             \t dl -> do
               -- the headers first, so that the time is that of the blocks
               _ <- waitForBest 300 t ((>= fromIntegral height) . (.height))
               start <- getCurrentTime
               cpu0 <- getCPUTime
+              -- the window of the download in the eventlog, with +RTS -l
+              traceMarkerIO ("start " <> show k)
               waitUntil 1800 "every block" ((>= height) . (.handed) <$> downloadStats dl)
+              traceMarkerIO ("end " <> show k)
               end' <- getCurrentTime
               cpu1 <- getCPUTime
               st <- downloadStats dl
@@ -378,7 +383,7 @@ withDownloadNode ::
   Network ->
   [String] ->
   ApplicationFor ->
-  (BlockHeight -> Block -> IO ()) ->
+  (BlockHeight -> Block -> ByteString -> IO ()) ->
   Params ->
   Mode ->
   (TestNode -> Downloader -> IO a) ->

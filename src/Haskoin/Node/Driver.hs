@@ -90,8 +90,6 @@ module Haskoin.Node.Driver
     Backend (..),
     Shared,
     newShared,
-    setFetching,
-    isFetching,
 
     -- * Sessions
     Session,
@@ -185,10 +183,11 @@ data Backend = Backend
 
 -- | What the connections know of each other: for each, by its number, what
 -- the others count; the transactions that one of them has asked a peer
--- for, so that the others do not ask for them again; and whether the block
--- download ("Haskoin.Node.Download") runs, which takes the blocks of the
--- connections that this node opened (see 'forMachine').
-data Shared = Shared !(TVar (Map Int Summary)) !(TVar (Set TxHash)) !(TVar Bool)
+-- for, so that the others do not ask for them again. Whether the block
+-- download runs is the sink of the peer manager
+-- ('Haskoin.Node.PeerMgr.peerMgrSetBlockSink'), which a connection reads
+-- before each message (see 'forMachine').
+data Shared = Shared !(TVar (Map Int Summary)) !(TVar (Set TxHash))
 
 -- | What a connection tells the others.
 data Summary = Summary
@@ -206,16 +205,7 @@ data Summary = Summary
 
 -- | No connection yet.
 newShared :: IO Shared
-newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newTVarIO False
-
--- | Say whether the block download runs. While it does, the blocks of the
--- connections that this node opened go to it and not to their machines.
-setFetching :: Shared -> Bool -> IO ()
-setFetching (Shared _ _ f) = atomically . writeTVar f
-
--- | Whether the block download runs.
-isFetching :: Shared -> IO Bool
-isFetching (Shared _ _ f) = readTVarIO f
+newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty
 
 -- | Who opened a connection, as the machine of this node is told.
 data Role
@@ -711,7 +701,7 @@ gather b app key w = do
   rates <- fetch app.feeRate (nub (wantedTxs <> map txHash (Map.elems transactions <> wholePool)))
   minFee <- app.minFeeRate
   others <- case b.shared of
-    Shared v _ _ -> Map.elems . Map.delete key <$> readTVarIO v
+    Shared v _ -> Map.elems . Map.delete key <$> readTVarIO v
   return
     Answers
       { now = floor (t * 1000000),
@@ -1018,7 +1008,7 @@ stepOn b key m app c input = do
           <> heard effects
           <> mapMaybe reported effects
   case b.shared of
-    Shared v _ _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
+    Shared v _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
   wantedNow <- requests a effects
   let notes = [e.because.reason | e <- effects, P.Ignore <- [e.action]]
   return (c', Step {out = outgoing, reports, more = wantedNow, done = v1.closing, notes})
@@ -1032,7 +1022,7 @@ stepOn b key m app c input = do
     -- ask another peer. The machine of Bitcoin Cash Node asks by itself.
     requests :: Answers -> [P.Effect n] -> IO [In]
     requests a effects = case (m, b.shared) of
-      (P.BitcoinCore _, Shared _ asked _) -> do
+      (P.BitcoinCore _, Shared _ asked) -> do
         let unseen h = Map.lookup h a.seenTxs == Just False
             new = nub [h | P.Hand (P.AnnouncedTx _ h) <- map (.action) effects, unseen h]
             done =
@@ -1135,4 +1125,4 @@ data Form = AsStored | Stripped
 -- | Forget a connection that ended.
 closeSession :: Backend -> Int -> IO ()
 closeSession b key = case b.shared of
-  Shared v _ _ -> atomically (modifyTVar' v (Map.delete key))
+  Shared v _ -> atomically (modifyTVar' v (Map.delete key))
