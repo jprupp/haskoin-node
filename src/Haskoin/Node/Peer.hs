@@ -558,7 +558,9 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
           OutPayload cmd bytes -> do
             liftIO $ logDebug logger (label <> " sending cmd " <> cs (show cmd) <> " as stored")
             yield (framePayload net cmd bytes)
-        liftIO (mapM_ (d.report p) step.reports)
+        liftIO $ do
+          forM_ step.notes $ \why -> logDebug logger (label <> " dropped: " <> why)
+          mapM_ (d.report p) step.reports
         if step.done then return Nothing else feed s' (step.more <> is)
       announce m = do
         atomically $ do

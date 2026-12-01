@@ -119,6 +119,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64)
@@ -260,6 +261,10 @@ data Report
     SentBlock
   | -- | the peer sent a transaction that the mempool took
     SentTx
+  | -- | the peer sent addresses that the node takes; the flag says that
+    -- they are news to pass on, and not the answer to a @getaddr@ or a long
+    -- list
+    HeardAddresses ![NetworkAddressV2] !Bool
   | -- | add to the ban score of the peer
     Scored !Int !P.Cite
   | -- | the address of the peer is to be discouraged
@@ -278,7 +283,10 @@ data Step = Step
     -- | inputs to take before any other: the rest of a @getdata@
     more :: ![In],
     -- | the machine closed the connection
-    done :: !Bool
+    done :: !Bool,
+    -- | why the machine dropped what it was given, when it did, in the
+    -- words of the source of the reference node: for the log
+    notes :: ![Text]
   }
 
 -- | Open a session. The arguments after the role: the address network of
@@ -376,7 +384,9 @@ data View = View
     -- | transactions waiting to be announced
     stateTxs :: ![TxHash],
     -- | the peer asked for the mempool
-    wantsMempool :: !Bool
+    wantsMempool :: !Bool,
+    -- | this node asked the peer for addresses and has no answer yet
+    awaitsAddresses :: !Bool
   }
 
 view :: P.Connection n -> View
@@ -411,7 +421,8 @@ view = \case
                 <> b.forInvRelay,
             stateAnnounced = b.forHeadersRelay,
             stateTxs = maybe [] (.toSend) s.txRelay,
-            wantsMempool = maybe False (.sendMempool) s.txRelay
+            wantsMempool = maybe False (.sendMempool) s.txRelay,
+            awaitsAddresses = s.getAddrSent
           }
   P.BchnConnection _ s ->
     let b = s.blocks
@@ -437,7 +448,8 @@ view = \case
                 <> b.toRequest,
             stateAnnounced = b.toAnnounce,
             stateTxs = s.relay.txsToSend,
-            wantsMempool = s.relay.sendMempool
+            wantsMempool = s.relay.sendMempool,
+            awaitsAddresses = s.getAddrSent
           }
 
 -- | The compact block that waits for the transactions of a @blocktxn@.
@@ -807,7 +819,10 @@ advanceOn b key m app c input0 = do
             return (fst r, snd r, [SentTx | verdict == P.TxAcceptedToMempool])
       MCompactBlock cb -> do
         rebuilt <- app.reconstruct cb
+        -- The machine of Bitcoin Cash Node finishes a block that was rebuilt
+        -- whole as one that lacked nothing: it asks for it to be filled.
         filled <- case rebuilt of
+          P.CompactComplete _ -> return (Just rebuilt)
           P.CompactMissing [] -> Just <$> app.complete cb []
           _ -> return Nothing
         (env1, keep) <- withHeaders env0 [cb.header] (P.Receive received)
@@ -835,11 +850,13 @@ advanceOn b key m app c input0 = do
           <> [Handshaken | not v0.connected, v1.connected]
           <> [Pinged rtt | v0.pingNonce /= 0, v1.pingNonce == 0, Just rtt <- [v1.lastPing], v1.lastPing /= v0.lastPing]
           <> extra
+          <> heard v0 a input effects
           <> mapMaybe reported effects
   case b.shared of
     Shared v _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
   wantedNow <- requests a input effects
-  return (Session m app c', Step {out = outgoing, reports, more = wantedNow <> rest, done = v1.closing})
+  let notes = [e.because.reason | e <- effects, P.Ignore <- [e.action]]
+  return (Session m app c', Step {out = outgoing, reports, more = wantedNow <> rest, done = v1.closing, notes})
   where
     plain (c', effects) = return (c', effects, [])
     -- The transactions of an inv to ask the peer for. The machine of
@@ -863,6 +880,28 @@ advanceOn b key m app c input0 = do
                 return unasked
             return (map (InNotice . RequestTx) fresh)
       _ -> return []
+    -- The addresses of an addr or addrv2 that the machine handed to the
+    -- address manager. They are passed on to other peers by the rule of
+    -- both nodes (@ProcessAddrs@): a message of at most ten addresses that
+    -- no getaddr of this node waits for, and of those only the addresses
+    -- seen in the last ten minutes. The machine of Bitcoin Core does not
+    -- say so itself.
+    heard :: View -> Answers -> In -> [P.Effect n] -> [Report]
+    heard v0 a input effects = case input of
+      InMessage (MAddr (Addr as)) -> told (map toNetworkAddressV2 as)
+      InMessage (MAddrV2 (AddrV2 as)) -> told as
+      _ -> []
+      where
+        told as
+          | not (any taken effects) = []
+          | otherwise =
+              let news = length as <= 10 && not v0.awaitsAddresses
+                  recent x = fromIntegral x.time > a.now `div` 1000000 - 600
+               in [HeardAddresses as False] <> [HeardAddresses (filter recent as) True | news, any recent as]
+    taken e = case e.action of
+      P.Process "addresses to the address manager" -> True
+      P.Process "add the addresses to addrman" -> True
+      _ -> False
     announced e = case e.action of
       P.Process "transaction announcement" -> True
       _ -> False

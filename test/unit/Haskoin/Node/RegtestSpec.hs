@@ -24,6 +24,7 @@ module Haskoin.Node.RegtestSpec (spec) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVarIO)
+import NQE (receive)
 import Control.Exception (finally)
 import Control.Monad (forM_, forever, replicateM_, void, when)
 import Data.ByteString.Char8 qualified as C8
@@ -112,40 +113,9 @@ withFullNode c f = do
   addr <- hostAddress c 0
   let full cfg = cfg {NC.listen = [listener], NC.maxInbound = 8, NC.application = memoryApplication mem}
   withTestNode net [addr] withConnection (full . setTimeout 600) $ \t ->
-    withAsync (follow t mem) $ \a -> link a >> f t mem
+    withAsync (followPeers t mem) $ \a -> link a >> f t mem
   where
     net = implNet c.impl
-
--- | What an application does with a node that follows the headers: fetch
--- the blocks of the best chain that it lacks from a peer that the node
--- connected to, keep them, and tell the node of its new tip.
-follow :: TestNode -> Memory -> IO ()
-follow t mem = forever $ do
-  best <- chainGetBest t.node.chain
-  have <- memoryHas mem (headerHash best.header)
-  outbound <- filter (not . (.inbound)) <$> getPeers t.node.peerMgr
-  case outbound of
-    o : _ | not have -> do
-      missing <- lacking best []
-      forM_ (chunks 16 missing) $ \batch ->
-        getBlocks t.net 30 o.mailbox (map (headerHash . (.header)) batch) >>= \case
-          Just blocks -> do
-            mapM_ (memoryAddBlock mem) blocks
-            nodeNewTip t.node (map (.header) blocks)
-          Nothing -> return ()
-    _ -> return ()
-  threadDelay 100000
-  where
-    lacking bn acc = do
-      have <- memoryHas mem (headerHash bn.header)
-      if have
-        then return acc
-        else
-          chainGetBlock t.node.chain bn.header.prev >>= \case
-            Just parent -> lacking parent (bn : acc)
-            Nothing -> return (bn : acc)
-    chunks _ [] = []
-    chunks n xs = take n xs : chunks n (drop n xs)
 
 -- | The best block of node number @i@: the tip of the blocks it validated.
 bestOf :: Container -> Int -> IO BlockHash
@@ -222,6 +192,57 @@ listenTests impl = do
       nodeTxAccepted t.node tx
       eventually 90 "node 1 to have the transaction" ((txid `isInfixOf`) <$> cli c 1 ["getrawmempool"])
       misbehaviourLogged c 1 `shouldReturn` False
+
+  it "carries the blocks of a node that connected to it to the node it connected to" $
+    withContainer impl $ \c -> do
+      startNode c 0 []
+      let wallet args = cli c 0 ("-rpcwallet=w" : args)
+      void $ cli c 0 ["createwallet", "w"]
+      addr <- wallet ["getnewaddress"]
+      void $ mineTo c 0 101 addr
+      withFullNode c $ \t mem -> do
+        tip <- waitForTip c 0 t
+        eventually 60 "the blocks of node 0 in memory" ((== 101) <$> memoryHeight mem)
+        startNode c 1 []
+        void $ cli c 1 ["addnode", inboundAddress 0, "onetry"]
+        eventually 120 "node 1 to have the chain" ((== headerHash tip.header) <$> bestOf c 1)
+        seen <- newTVarIO []
+        let watch = forever $ do
+              e <- receive t.events
+              case e of
+                PeerEvent (PeerMessage _ m) -> atomically (modifyTVar' seen (msgType m :))
+                _ -> return ()
+            heard cmd = elem cmd <$> readTVarIO seen
+        withAsync watch $ \_ -> do
+          -- Blocks found by node 1 come to this node on the connection that
+          -- node 1 opened, and go on to node 0 on the one that this node
+          -- opened. The node asks for a single new block as a compact block.
+          _ <- mine c 1 1
+          one <- bestOf c 1
+          eventually 60 "node 0 to have the block of node 1" ((== one) <$> bestOf c 0)
+          -- Bitcoin Cash Node leaves the choice of the peer to ask to the
+          -- part of the node that downloads blocks, which here is the
+          -- application of the test, with a plain getdata.
+          heard MCCmpctBlock `shouldReturn` True
+          -- A block with a transaction that this node has never seen: the
+          -- compact block cannot be rebuilt, and the node asks for the rest.
+          -- The transaction is made and mined at once on node 0, which
+          -- announces transactions only after a delay; a few tries make sure
+          -- that one block wins the race.
+          let race n = do
+                _ <- wallet ["sendtoaddress", mineAddress, "1"]
+                _ <- mine c 0 1
+                two <- bestOf c 0
+                eventually 60 "node 1 to have the block of node 0" ((== two) <$> bestOf c 1)
+                asked <- heard MCGetBlockTxn
+                if asked || n <= (1 :: Int) then return asked else race (n - 1)
+          asked <- race 5
+          -- node 1 took a compact block from this node and asked it for the
+          -- transaction it lacked, when it is a node that asks for compact
+          -- blocks at once
+          when (impl == BitcoinCore) $ asked `shouldBe` True
+          misbehaviourLogged c 0 `shouldReturn` False
+          misbehaviourLogged c 1 `shouldReturn` False
 
 -- | How the node under test follows the chain of the nodes.
 chainTests :: Impl -> Spec

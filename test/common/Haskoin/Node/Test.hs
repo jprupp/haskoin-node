@@ -51,6 +51,7 @@ module Haskoin.Node.Test
     waitForPeer,
     waitForDisconnect,
     waitForBest,
+    followPeers,
     zeroAddress,
   )
 where
@@ -60,13 +61,13 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVarIO, writeTVar)
 import Control.Exception (finally)
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_, unless, when)
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Default (def)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Data.List (elemIndex)
+import Data.List (elemIndex, sortOn)
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Serialize (decode, encode, runGet, runPut)
 import Data.Text (Text)
@@ -78,6 +79,7 @@ import Database.RocksDB qualified as R
 import Haskoin
 import Haskoin.Node
 import Haskoin.Node qualified as NC (NodeConfig (..))
+import Haskoin.Node.Application.Memory
 import Haskoin.Node.Peer.Remote qualified as Model
 import NQE
 import Network.Socket (SockAddr (..))
@@ -484,3 +486,53 @@ testRemote net =
 -- genesis block.
 testFacts :: Network -> Message -> IO Model.Facts
 testFacts net _ = return Model.Facts {now = 0, best = genesisNode net, known = mempty}
+
+-- | What an application does with a node that follows the headers: fetch
+-- the blocks of the best chain that it lacks from a peer, keep them, and tell the node whenever its tip has moved,
+-- whether by a block fetched here or by one that a peer sent and the node
+-- gave the application.
+followPeers :: TestNode -> Memory -> IO ()
+followPeers t mem = memoryTip mem >>= go
+  where
+    go told = do
+      best <- chainGetBest t.node.chain
+      have <- memoryHas mem (headerHash best.header)
+      -- the peers that the node connected to first, then the others: a
+      -- block that a peer announced may be one that only it has
+      peers <- sortOn (.inbound) <$> getPeers t.node.peerMgr
+      unless (have || null peers) $ do
+        missing <- lacking best []
+        forM_ (chunks 16 missing) $ \batch -> do
+          let wanted = map (headerHash . (.header)) batch
+              try [] = return ()
+              try (o : os) =
+                getBlocks t.net 30 o.mailbox wanted >>= \case
+                  Just blocks -> mapM_ (memoryAddBlock mem) blocks
+                  Nothing -> try os
+          try peers
+      tip <- memoryTip mem
+      when (tip /= told) $
+        chainGetBlock t.node.chain tip >>= \case
+          Just bn -> do
+            -- the blocks since the last tip told, if it is an ancestor
+            new <- since told bn []
+            nodeNewTip t.node (map (.header) new)
+          Nothing -> return ()
+      threadDelay 100000
+      go tip
+    lacking bn acc = do
+      have <- memoryHas mem (headerHash bn.header)
+      if have
+        then return acc
+        else
+          chainGetBlock t.node.chain bn.header.prev >>= \case
+            Just parent -> lacking parent (bn : acc)
+            Nothing -> return (bn : acc)
+    since told bn acc
+      | headerHash bn.header == told || length acc >= 8 = return acc
+      | otherwise =
+          chainGetBlock t.node.chain bn.header.prev >>= \case
+            Just parent -> since told parent (bn : acc)
+            Nothing -> return (bn : acc)
+    chunks _ [] = []
+    chunks n xs = take n xs : chunks n (drop n xs)

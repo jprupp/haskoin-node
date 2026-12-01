@@ -5,6 +5,7 @@
 module Haskoin.Node.ListenSpec (spec) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM
 import Control.Exception (finally)
@@ -278,6 +279,43 @@ spec = do
         eventually 10 "the blocks to reach the application" ((== 2) <$> memoryHeight mem)
         eventually 10 "the transaction to reach the mempool" (elem (txHash tx) <$> memoryMempool mem)
 
+    it "syncs with another node in both directions through a socket" $
+      withSystemTempDirectory "haskoin-node-listen-" $ \dir -> do
+        -- Five blocks go back: the machine of Bitcoin Core in haskoin-core
+        -- fetches no more than five announced blocks at once (its count of
+        -- the blocks walked grows too fast), and what is past that is for
+        -- the block download to ask for.
+        blocks <- chainOf net 25
+        memA <- newMemory net
+        memB <- newMemory net
+        let path = dir </> "node.sock"
+            (old, new) = splitAt 20 blocks
+            hash = headerHash . (.header)
+            cfgA c =
+              c {NC.listen = [listenOn (SockAddrUnix path)], NC.maxInbound = 4, NC.application = memoryApplication memA}
+            cfgB c = c {NC.application = memoryApplication memB}
+        withTestNode net [] withConnection cfgA $ \a ->
+          withAsync (followPeers a memA) $ \_ -> do
+            _ <- nodeAddHeaders a.node (map (.header) old)
+            mapM_ (memoryAddBlock memA) old
+            withTestNode net ["unix:" <> path] withConnection cfgB $ \b ->
+              withAsync (followPeers b memB) $ \_ -> do
+                -- from the node that listens to the node that connected
+                eventually 30 "the second node to have the chain of the first" $
+                  (== hash (last old)) <$> memoryTip memB
+                -- and back: blocks that the second node finds
+                _ <- nodeAddHeaders b.node (map (.header) new)
+                mapM_ (memoryAddBlock memB) new
+                eventually 30 "the first node to have the blocks of the second" $
+                  (== hash (last new)) <$> memoryTip memA
+                memoryHeight memA `shouldReturn` 25
+
+    it "closes on a peer that asks for the mempool without the right to, on Bitcoin" $ do
+      blocks <- chainOf net 2
+      withServingNode net blocks $ \q _ _ -> do
+        gone <- scripted net q 1 (afterHandshake net (`remoteSend` MMempool))
+        eventually 10 "the connection to close" (readTVarIO gone)
+
     it "answers getheaders with the headers after the locator" $ do
       blocks <- chainOf net 12
       withServingNode net blocks $ \q _ _ -> do
@@ -392,6 +430,61 @@ spec = do
         eventually 10 "the second transaction" (elem (txHash good) <$> memoryMempool mem)
         pool <- memoryMempool mem
         (txHash dressed `elem` pool, txWitnessHash dressed `elem` pool) `shouldBe` (False, False)
+
+  describe "addresses" $ do
+    it "learns them from a peer it asked, gives some to a peer that asks, and passes news on" $ do
+      now <- nowTimestamp
+      q <- newTQueueIO
+      toOutbound <- newTVarIO []
+      toInbound <- newTVarIO []
+      let address i =
+            ( now,
+              NetworkAddress (fullNodeServices net) (inetHostAddress 8333 (tupleToHostAddress (45, 1, 1, i)))
+            )
+          book = map address [1 .. 12]
+          news = address 100
+          addresses = \case
+            MAddr (Addr as) -> map snd as
+            MAddrV2 (AddrV2 as) -> [a | Just (_, a) <- map fromNetworkAddressV2 as]
+            _ -> []
+          record v m = atomically (modifyTVar' v (<> addresses m))
+          -- the peer that the node connects to answers its getaddr
+          outbound r = do
+            v <- remoteVersion net (fullNodeServices net) =<< randomIO
+            remoteSend r (MVersion v)
+            let go =
+                  remoteReceive r >>= \case
+                    Nothing -> return ()
+                    Just m -> do
+                      case m of
+                        MVersion _ -> remoteSend r MVerAck
+                        MPing (Ping n) -> remoteSend r (MPong (Pong n))
+                        MGetAddr -> remoteSend r (MAddr (Addr book))
+                        MGetHeaders _ -> remoteSend r (headersMessage [])
+                        _ -> record toOutbound m
+                      go
+            go
+          cfg c = c {NC.listen = [queueListener q], NC.maxInbound = 4, NC.discover = True}
+      withTestNode net ["10.1.1.1"] (\_ -> memoryConnection net outbound) cfg $ \t -> do
+        _ <- waitForPeer t
+        -- a peer that asks for addresses, and listens
+        _ <- scripted net q 1 . afterHandshake net $ \r -> do
+          remoteSend r MGetAddr
+          let go = remoteReceive r >>= maybe (return ()) (\m -> record toInbound m >> go)
+          go
+        _ <- waitForPeer t
+        -- a peer with news: one address, seen now
+        _ <- scripted net q 2 (afterHandshake net (\r -> remoteSend r (MAddr (Addr [news]))))
+        -- the nodes send addresses on a timer of thirty seconds on average
+        eventually 240 "the news to reach both other peers" $ do
+          o <- readTVarIO toOutbound
+          i <- readTVarIO toInbound
+          return (snd news `elem` o && snd news `elem` i)
+        eventually 240 "the answer to getaddr" $
+          any (`elem` map snd book) <$> readTVarIO toInbound
+        given <- filter (`elem` map snd book) <$> readTVarIO toInbound
+        -- 23 percent of the thirteen addresses that the node knows
+        length given `shouldSatisfy` (\n -> n >= 1 && n <= 2)
 
   describe "a peer that breaks the rules" $ do
     it "is not answered before its version, and not punished for it, on Bitcoin" $

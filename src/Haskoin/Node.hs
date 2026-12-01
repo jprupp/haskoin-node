@@ -399,8 +399,6 @@ peerEvents ch mgr input output = go R.newRouter
         _ | p.driven -> case m of
           MVersion _ -> peerMgrSync mgr >> now
           MVerAck -> peerMgrSync mgr >> now
-          MAddr (Addr ns)
-            | online -> peerMgrAddrs mgr p (map snd ns) >> later (peerMgrThen mgr)
           -- the headers of a peer that this node chose are still for the
           -- chain to sync (see 'Haskoin.Node.Driver.forMachine')
           MHeaders (Headers hs)

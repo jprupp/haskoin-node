@@ -140,10 +140,10 @@ import Control.Monad (forM_, unless, void, when, (<=<))
 import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.Function (on)
-import Data.List (find, sort)
+import Data.List (find, sort, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Serialize (encode)
@@ -816,12 +816,74 @@ isOwnNonce mgr n = any own <$> readTVarIO mgr.peers
   where
     own o = not o.inbound && o.nonce == n && not (isOnline o.state)
 
--- | The addresses to give a peer that asks for some. The address book does
--- not say yet which of its addresses are good enough to pass on, so none
--- is given: this function is the place where a port of the address manager
--- of the reference nodes will answer.
+-- | The address manager of the node, as the rest of it sees one: the two
+-- calls of the address manager of the reference nodes that the protocol
+-- needs. The address book of this module answers them today
+-- ('bookManager'); a port of @AddrMan@ answers the same two with its @add@
+-- and its @getAddr@.
+data AddressManager = AddressManager
+  { -- | addresses that a peer sent, with the address of that peer
+    -- (@AddrMan::Add@)
+    learn :: SockAddr -> [NetworkAddressV2] -> IO (),
+    -- | addresses for a peer that asks: at most so many, and at most so
+    -- many percent of those known (@AddrMan::GetAddr@)
+    give :: Int -> Int -> IO [NetworkAddressV2]
+  }
+
+-- | The most addresses of an answer to @getaddr@, and the share of the
+-- known addresses that it may give, in percent (@MAX_ADDR_TO_SEND@ and
+-- @MAX_PCT_ADDR_TO_SEND@ of both nodes).
+maxAddrToSend, maxPctAddrToSend :: Int
+maxAddrToSend = 1000
+maxPctAddrToSend = 23
+
+-- | The address book as an address manager. It learns the routable IPv4
+-- and IPv6 addresses, when discovery is on. It gives a random choice of the
+-- addresses that it was told of or connected to, never the configured ones,
+-- which are the operator's. The book keeps neither the services nor the
+-- time that an address was last seen: those it gives are stamped now, with
+-- the services of a full node, which is what the node asks of the peers it
+-- connects to.
+bookManager :: PeerMgr -> AddressManager
+bookManager mgr =
+  AddressManager
+    { learn = \_ as ->
+        when mgr.config.discover $ do
+          let sas = filter isRoutable (mapMaybe toSock as)
+          atomically . modifyTVar' mgr.addresses $ \book -> foldr (addAddress Discovered) book sas,
+      give = \most pct -> do
+        book <- readTVarIO mgr.addresses
+        now <- getCurrentTime
+        let net = mgr.config.net
+            services = if net.segWit then nodeNetwork .|. nodeWitness else nodeNetwork
+            stamp = floor (utcTimeToPOSIXSeconds now) :: Word32
+            known =
+              [ toNetworkAddressV2 (stamp, NetworkAddress services h)
+              | sa <- knownAddresses book,
+                addressSource sa book /= Just Configured,
+                isRoutable sa,
+                Just h <- [sockToHostAddress sa]
+              ]
+            count = min most (pct * length known `div` 100)
+        keys <- mapM (const (randomIO :: IO Word64)) known
+        return (take count (map snd (sortOn fst (zip keys known))))
+    }
+  where
+    toSock a = hostToSockAddr . (.address) . snd <$> fromNetworkAddressV2 a
+
+-- | The addresses to give a peer that asks for some.
 addressesToGive :: PeerMgr -> IO [NetworkAddressV2]
-addressesToGive _ = return []
+addressesToGive mgr = (bookManager mgr).give maxAddrToSend maxPctAddrToSend
+
+-- | Pass an address on to two other peers, as both nodes do
+-- (@RelayAddress@). They choose the two by a hash that changes once a day;
+-- here they are drawn at random.
+relayAddress :: PeerMgr -> Peer -> NetworkAddressV2 -> IO ()
+relayAddress mgr from a = do
+  ops <- filter (\o -> o.mailbox /= from && o.mailbox.driven && isOnline o.state) <$> readTVarIO mgr.peers
+  keys <- mapM (const (randomIO :: IO Word64)) ops
+  forM_ (take 2 (map snd (sortOn fst (zip keys ops)))) $ \o ->
+    Tell (RelayAddress a) `send` o.mailbox.mailbox
 
 -- | Take the report of a protocol machine.
 peerReport :: PeerMgr -> Peer -> Report -> IO ()
@@ -844,6 +906,11 @@ peerReport mgr p r = do
       peerInput mgr p $ case waiting of
         Just (_, n) -> GotPong now n
         Nothing -> Measured (fromIntegral rtt / 1000000)
+    HeardAddresses as False -> do
+      source <- maybe (SockAddrUnix "") (.address) <$> getOnlinePeer mgr p
+      (bookManager mgr).learn source as
+    HeardAddresses as True ->
+      forM_ (filter routable as) (relayAddress mgr p)
     SentBlock -> touch (\o -> o {lastBlock = Just now})
     SentTx -> touch (\o -> o {lastTx = Just now})
     Scored n c ->
@@ -857,6 +924,7 @@ peerReport mgr p r = do
         atomically (modifyTVar' mgr.banned (Map.insert h (fromIntegral secs `addUTCTime` now)))
     Closing why c -> peerInput mgr p (Closed now why c.reason)
   where
+    routable a = maybe False (isRoutable . hostToSockAddr . (.address) . snd) (fromNetworkAddressV2 a)
     touch f = atomically . modifyTVar' mgr.peers $ map (\o -> if o.mailbox == p then f o else o)
     withNonce n o =
       OnlinePeer
