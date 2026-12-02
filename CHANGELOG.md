@@ -229,6 +229,11 @@ network and what it does not.
   the block, and nobody was asked for it. The last unknown block that each
   peer announced is now looked for again when the best header changes
   (`hashLastUnknownBlock` of Bitcoin Core).
+- The router of `Haskoin.Node` began holding a peer's messages for the
+  announcement of the peer at its `version` when the peer manager had
+  announced it already, which a connection run by a protocol machine can
+  do ahead of the router: headers that the peer sent before its `verack`
+  then reached the chain. Only the `verack` starts the holding now.
 
 ## [2.8.0] - Unreleased
 

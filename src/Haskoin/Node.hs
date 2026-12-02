@@ -381,8 +381,14 @@ peerEvents ch mgr input output = go R.newRouter
         ticklePeer mgr p
         handle False p m
         -- the handshake may be complete now; if the peer manager announced
-        -- the peer, hold its next messages until the announcement comes
-        if handshake m
+        -- the peer, hold its next messages until the announcement comes.
+        -- Only a verack completes it, as @fSuccessfullyConnected@ is set
+        -- in both reference nodes: the machine of a driven connection
+        -- answers ahead of this thread, and the peer manager may have
+        -- announced the peer when its version comes through here, but what
+        -- the peer sent between its version and its verack is still from
+        -- before the handshake, and is not held for the chain.
+        if completes m
           then do
             announced <- maybe False (.state.announced) <$> getOnlinePeer mgr p
             if announced then route router (R.HandshakeDone p) else return router
@@ -441,6 +447,9 @@ peerEvents ch mgr input output = go R.newRouter
     servesChain o = not o.inbound || maybe False ((/= 0) . (.&. nodeNetwork) . (.services)) o.version
     handshake = \case
       MVersion _ -> True
+      MVerAck -> True
+      _ -> False
+    completes = \case
       MVerAck -> True
       _ -> False
     -- what the reference nodes send between their version and their

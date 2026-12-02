@@ -205,6 +205,11 @@ on every run.
 - `Awaiting`: right after the message that completes the handshake, the
   router asks the peer manager whether it announced the peer. If it did,
   messages are held, in order, until `PeerConnected` comes through the queue.
+  That message is the `verack`, never the `version`: the machine of a
+  connection answers ahead of the router, so the peer may be announced
+  already when its `version` comes through, and holding from there passed
+  on to the chain the headers that a peer sent before its `verack` (seen
+  under load, as 15 headers kept from such a peer).
 - `Announced`: the held messages, then every new one, are handled as from an
   online peer.
 - `PeerDisconnected` ends the route.
