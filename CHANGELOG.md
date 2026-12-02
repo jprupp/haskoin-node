@@ -149,7 +149,11 @@ network and what it does not.
   - the Merkle root of `blockMutation` is a port of `ComputeMerkleRoot`
     (`computeMerkleRoot`, exported), not `buildMerkleRoot` of haskoin-core,
     whose pairing of hashes allocated 15 kB a pair: 43 to 19 bytes
-    allocated for each byte of block, 231/405/472 to 322/715/900.
+    allocated for each byte of block, 231/405/472 to 322/715/900;
+  - a socket is read into a buffer of 64 kB, each read given on as a slice
+    of it (`socketConduits`), where `recv` took 32 kB and a copy for every
+    read; the framing copies a payload of one small piece out of the
+    buffer: 19 to 15 bytes a byte, 322/715/900 to 326/766/1028.
 - **Blocks of the download bypass the router.** While `Haskoin.Node.Download`
   runs, each connection that the node opened hands its blocks, compact
   blocks and `blocktxn` to the sink of the downloader (`BlockSink`,

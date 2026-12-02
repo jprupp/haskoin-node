@@ -40,17 +40,18 @@ import Conduit (liftIO, yield)
 import Control.Applicative ((<|>))
 import Control.Arrow (second)
 import Control.Exception (IOException, bracket, bracketOnError, catch, finally, mask_)
-import Control.Monad (forever, unless, when)
+import Control.Monad (forever, when)
 import Data.Bits (complement, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
-import Data.ByteString qualified as B
 import Data.Conduit.Network (sinkSocket)
 import Data.List (elemIndex)
 import Data.Maybe (fromMaybe)
-import Data.Streaming.Network (clientSettingsTCP, getReadBufferSize, getSocketFamilyTCP)
+import Data.ByteString.Internal (ByteString (BS), mallocByteString)
+import Data.Streaming.Network (getSocketFamilyTCP)
 import Data.String.Conversions (cs)
 import Data.Time.Clock (NominalDiffTime)
 import Data.Word (Word16, Word8)
+import Foreign.ForeignPtr (plusForeignPtr, withForeignPtr)
 import Haskoin (AddressNetwork (..), HostAddress, Network (..), inetHostAddress, sockToHostAddress)
 import Haskoin.Node.Peer (Conduits (..), WithConnection)
 import Network.Socket
@@ -71,11 +72,11 @@ import Network.Socket
     hostAddress6ToTuple,
     hostAddressToTuple,
     listen,
+    recvBuf,
     setSocketOption,
     socket,
     tupleToHostAddress6,
   )
-import Network.Socket.ByteString (recv)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
@@ -301,14 +302,36 @@ listenOn sa handler =
       _ -> from
 
 -- | The byte streams of a connected socket.
+--
+-- The bytes are read into a buffer of 64 kB, each read into the space that
+-- the reads before it left, and each piece is given on as a slice of the
+-- buffer, which is never written again where a piece was given. A new
+-- buffer is taken when less than 4 kB are left. A read so costs its bytes
+-- and nothing more.
+--
+-- @recv@ of the network package, which this replaces, takes a buffer of
+-- the size asked for each read and copies what came into one of the right
+-- size: 32 kB and a copy for every read. A reader that keeps up with its
+-- peer reads a few kB at a time, so that was five bytes allocated for each
+-- byte received, a quarter of what the node allocated for a block. The
+-- cost of the slices is that a piece keeps its whole buffer alive: the
+-- framing of the messages ("Haskoin.Node.Peer") copies the payload of a
+-- message out of its pieces, so that what the node keeps, such as a block
+-- parked for the download, holds no buffer.
 socketConduits :: Socket -> Conduits
-socketConduits s = Conduits {inboundConduit = source, outboundConduit = sinkSocket s}
+socketConduits s = Conduits {inboundConduit = fresh, outboundConduit = sinkSocket s}
   where
-    -- Pieces of the size that the TCP client of streaming-commons reads.
-    size = getReadBufferSize (clientSettingsTCP 0 "")
-    source = do
-      bs <- liftIO (recv s size)
-      unless (B.null bs) (yield bs >> source)
+    size = 65536
+    least = 4096
+    fresh = liftIO (mallocByteString size) >>= \fp -> source fp 0
+    source fp used
+      | size - used < least = fresh
+      | otherwise = do
+          let at = fp `plusForeignPtr` used
+          n <- liftIO (withForeignPtr at (\p -> recvBuf s p (size - used)))
+          when (n > 0) $ do
+            yield (BS at n)
+            source fp (used + n)
 
 -- | The address of a peer as the version message carries it: the zero
 -- address for a Unix socket, which has none, as Bitcoin Core sends when it

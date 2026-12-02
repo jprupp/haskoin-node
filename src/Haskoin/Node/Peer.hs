@@ -651,7 +651,7 @@ frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
     | mgc /= net.magic -> yield (Bad (P.WrongMagic mgc) (Just (WrongNetwork mgc)))
     | len > maxPayloadSize net cmd -> yield (Bad (P.Oversized name len) (Just (MessageTooLarge cmd len)))
     | otherwise -> do
-        payload <- B.concat <$> takePieces (fromIntegral len)
+        payload <- joined <$> takePieces (fromIntegral len)
         if checkSum32 payload /= chk
           then yield (Bad (P.BadChecksum name) Nothing)
           -- the payload alone: its checksum is checked, and a block read
@@ -681,6 +681,14 @@ frameConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
       pieces <- takeCE n .| sinkList
       when (sum (map B.length pieces) /= n) $ bad ConnectionClosed
       return pieces
+    -- The payload in a buffer of its own. Pieces of a socket are slices of
+    -- a buffer of 64 kB ("Haskoin.Node.Address.socketConduits"), which a
+    -- payload kept as a slice would keep whole: several pieces are copied
+    -- into one, and so is one piece smaller than such a buffer. A larger
+    -- piece, as a decrypted packet of the encrypted transport, is its own.
+    joined = \case
+      [x] | B.length x < 65536 -> B.copy x
+      xs -> B.concat xs
     bad :: PeerException -> ConduitT i o IO a
     bad e = liftIO $ do
       let level = case e of
