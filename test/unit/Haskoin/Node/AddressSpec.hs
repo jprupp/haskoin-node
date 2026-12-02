@@ -1,6 +1,6 @@
 module Haskoin.Node.AddressSpec (spec) where
 
-import Conduit (await, runConduit, yield, (.|))
+import Conduit (await, runConduit, sinkList, yield, (.|))
 import Control.Concurrent.Async (withAsync)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_)
@@ -10,9 +10,18 @@ import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Data.Word (Word16, Word8)
 import Haskoin (Network (..), btcRegTest, inetHostAddress, sockToHostAddress)
 import Haskoin.Node (Conduits (..), toHostService, toSockAddr)
-import Haskoin.Node.Address (NetGroup (..), isRoutable, netGroup, peerHostAddress, withConnection)
+import Data.ByteString qualified as B
+import Haskoin.Node.Address
+  ( NetGroup (..),
+    isRoutable,
+    netGroup,
+    peerHostAddress,
+    socketConduits,
+    withConnection,
+  )
 import Network.Socket
   ( Family (AF_INET, AF_UNIX),
+    ShutdownCmd (ShutdownSend),
     SockAddr (..),
     SocketType (Stream),
     accept,
@@ -21,7 +30,9 @@ import Network.Socket
     connect,
     defaultProtocol,
     listen,
+    shutdown,
     socket,
+    socketPair,
     socketPort,
     tupleToHostAddress,
     tupleToHostAddress6,
@@ -39,6 +50,20 @@ v6 t = SockAddrInet6 8333 0 (tupleToHostAddress6 t) 0
 
 spec :: Spec
 spec = do
+  describe "socketConduits" $
+    it "keeps every piece it gave as it was while it reads on into its buffers" $ do
+      -- 3 MB in writes of 1 to 9000 bytes: many reads to a buffer of
+      -- 64 kB, and some 50 buffers; every piece is held to the end, and
+      -- a piece written over by a later read would change their sum
+      let sizes = take 700 (cycle [1, 4000, 9000, 17, 6500, 2048, 8191])
+          chunk k n = B.replicate n (fromIntegral (k * 7 + 3))
+          chunks = zipWith chunk [0 :: Int ..] sizes
+      bracket (socketPair AF_UNIX Stream defaultProtocol) (\(a, b) -> close a >> close b) $ \(a, b) ->
+        withAsync (mapM_ (sendAll a) chunks >> shutdown a ShutdownSend) $ \_ -> do
+          pieces <- runConduit ((socketConduits b).inboundConduit .| sinkList)
+          length pieces `shouldSatisfy` (> 50)
+          B.concat pieces == B.concat chunks `shouldBe` True
+
   describe "routable addresses" $ do
     it "refuses the reserved IPv4 ranges"
       $ forM_

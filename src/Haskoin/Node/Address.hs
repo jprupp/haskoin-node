@@ -33,6 +33,7 @@ module Haskoin.Node.Address
     connectTimeout,
     peerHostAddress,
     seenAs,
+    socketConduits,
   )
 where
 
