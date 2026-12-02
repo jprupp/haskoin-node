@@ -495,6 +495,12 @@ chainSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
           _ <- expectGetHeaders a
           -- queue a again while it is syncing
           chainBlocksAnnounced ct.chain a.peer [hashAt 5]
+          -- Bitcoin Cash Node answers the announcement at once while the
+          -- peer is connected (ProcessMessage, INV); that request is not
+          -- one sent after the disconnection
+          case net.chain of
+            Bitcoin -> return ()
+            BitcoinCash -> void (expectGetHeaders a)
           chainPeerDisconnected ct.chain a.peer
           _ <- answer ct b short
           _ <- waitHeight ct 20

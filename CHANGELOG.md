@@ -223,6 +223,9 @@ network and what it does not.
   `ChainInvalidated` and `ChainReconsidered`.
 
 ### Fixed
+- The test "never asks a peer for headers after it disconnects" failed on
+  Bitcoin Cash: it counted the `getheaders` that the chain sends, as Bitcoin
+  Cash Node does, in answer to an announcement made before the disconnection.
 - The block download found while measuring it: it took a peer's headers
   before the chain had stored them, so that with a chain of more than 2000
   headers it never learned where the peer's chain ended (headers and
