@@ -146,12 +146,12 @@ newtype ApplicationFor = ApplicationFor (forall (n :: P.Node). P.Machine n -> Ap
 -- | An application with nothing to serve and nothing to check: its chain is
 -- the genesis block, its mempool is empty, it looks at no block, and it
 -- says it has every transaction, so that the node asks its peers for none.
--- It says too that it has every block ('P.HaveData'), so that the machine
+-- It says too that it has every block (@HaveData@), so that the machine
 -- of a connection asks its peer for none by itself: a block that a peer
 -- announced in a compact block was otherwise asked for again at each tick,
 -- as a reference node asks for a block that it took and did not keep. A
 -- block that a peer sends is therefore one that it had
--- ('P.BlockDuplicate'): one taken as new makes the machine ask the peer to
+-- (@BlockDuplicate@): one taken as new makes the machine ask the peer to
 -- announce blocks as compact blocks
 -- (@MaybeSetPeerAsAnnouncingHeaderAndIDs@), which this application cannot
 -- use, and which the machine dropped while the genesis tip looked old.
