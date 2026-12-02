@@ -672,6 +672,7 @@ An alert on errors is then an alert about the node, not about the network.
 ### Accepting connections
 
 ```haskell
+import Haskoin.Node.Eviction (connectionLimits)
 import Network.Socket (SockAddr (..), tupleToHostAddress)
 
 cfg
