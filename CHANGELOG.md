@@ -143,6 +143,16 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **Header sync allocates a fifth of what it did** (`Haskoin.Node.Chain.Database`):
+  nodes are read with `R.get` and cereal's decoder rather than through
+  `retrieveCommon`, keys are written by hand, and the nodes that a run of
+  `runHeaders` stores are read back from memory. Validating and storing a
+  header allocated 740 kB on Bitcoin's regtest and 140 kB on Bitcoin Cash's;
+  it allocates 170 kB and 25 kB, the same at 10,000 and at 100,000 headers
+  (the spec "cost of a header"). The cost never grew with the chain: it grew
+  within a retarget period on regtest, the walk of haskoin-core back to the
+  last block of normal difficulty, which is what looked linear. A stored
+  node that cannot be decoded throws `CorruptHeader`.
 - **Less allocation for each block received** (bulk download, Bitcoin Core
   regtest, blocks of 200 kB, default RTS, before and after, blocks a second
   with 1/3/6 peers):

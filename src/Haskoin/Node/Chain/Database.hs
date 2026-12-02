@@ -47,6 +47,23 @@
 --   of its whole index in memory; here it would be a walk of the database.
 --   The marks are few, the walk to an ancestor is short, and a header stored
 --   after the mark is covered without being written again.
+--
+-- = Cost of a header
+--
+-- 'connectBlocks' reads some fifteen nodes for each header it validates on
+-- Bitcoin Cash, and some eighty-five on Bitcoin's regtest, where it walks
+-- back to the last block of normal difficulty: the number does not grow
+-- with the chain, but every read counts. The nodes are read with
+-- @R.get@ and decoded by cereal (about 2 kB each), not through
+-- @retrieveCommon@ of rocksdb-query, whose key went through a builder of
+-- cereal and whose value was decoded at 6 kB; keys are written by hand and
+-- values by 'encodeDirect'. The nodes a run stores are kept for the rest of
+-- the run ('runHeaders'), so that the parents of the next header are not
+-- read back. Together they took the cost of a header from 140 kB to 25 kB
+-- on Bitcoin Cash's regtest, and from 740 kB to 170 kB on Bitcoin's (with
+-- optimisation; the test "cost of a header" of the chain spec holds them).
+-- The keys and values are those of the 'Serialize' instances: the store is
+-- the same on disk.
 module Haskoin.Node.Chain.Database
   ( ChainDB (..),
     initChainDB,
@@ -60,6 +77,7 @@ module Haskoin.Node.Chain.Database
     saveBlob,
     Blob (..),
     MissingBestBlock (..),
+    CorruptHeader (..),
     getMarks,
     putMark,
     deleteMark,
@@ -69,24 +87,23 @@ where
 
 import Control.Exception (Exception, throwIO)
 import Control.Monad (guard, unless, when)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
+import Data.ByteString.Short qualified as Short
+import Data.Bytes.Serial (Serial (..))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
-import Data.Serialize (Serialize (..), getWord8, putWord8)
+import Data.Serialize (Serialize (..), decode, getWord8, putWord8)
 import Data.Word (Word32, Word64)
 import Database.RocksDB (BatchOp, ColumnFamily, DB)
 import Database.RocksDB qualified as R
 import Database.RocksDB.Query
   ( Key,
     KeyValue,
-    deleteOp,
-    deleteOpCF,
     insert,
     insertCF,
-    insertOp,
-    insertOpCF,
     matchingAsList,
     matchingAsListCF,
     remove,
@@ -95,6 +112,7 @@ import Database.RocksDB.Query
     writeBatch,
   )
 import Haskoin hiding (Key)
+import Haskoin.Util.Direct (encodeDirect)
 
 -- | Where headers are stored: a database and an optional column family.
 data ChainDB = ChainDB
@@ -177,16 +195,6 @@ loadBlob c = retrieveCommon c.db c.cf
 saveBlob :: ChainDB -> Blob -> ByteString -> IO ()
 saveBlob = insertCommon
 
--- | Key of a block header.
-newtype BlockHeaderKey = BlockHeaderKey BlockHash
-  deriving stock (Eq, Show)
-
-instance Serialize BlockHeaderKey where
-  get = getWord8 >>= guard . (== 0x90) >> BlockHeaderKey <$> get
-  put (BlockHeaderKey bh) = putWord8 0x90 >> put bh
-
-instance KeyValue BlockHeaderKey BlockNode
-
 -- | Key of the best block.
 data BestBlockKey = BestBlockKey
   deriving stock (Eq, Show)
@@ -196,6 +204,11 @@ instance Serialize BestBlockKey where
   put BestBlockKey = putWord8 0x91
 
 instance KeyValue BestBlockKey BlockNode
+
+-- | The key of the best block, as the 'Serialize' instance of t'BestBlockKey'
+-- writes it.
+bestKeyBytes :: ByteString
+bestKeyBytes = B.singleton 0x91
 
 -- | Key of a block marked invalid by the application, or with no hash the
 -- prefix of all of them.
@@ -255,29 +268,79 @@ getTips c = do
 -- | The writes that store a header: the header, it as a tip, and its parent
 -- no longer one. In a batch of headers that follow one another, each one
 -- takes the place of the one before as a tip, and the batch is applied in
--- order.
+-- order. The keys and the value are written by hand ('headerKeyBytes',
+-- 'nodeBytes'): see "Cost of a header" in the module header.
 storeOps :: ChainDB -> BlockNode -> [BatchOp]
-storeOps c bn = case c.cf of
-  Nothing ->
-    [insertOp (nodeKey bn) bn]
-      <> [deleteOp (TipKey bn.header.prev) | not genesis]
-      <> [insertOp (TipKey (headerHash bn.header)) ()]
-  Just cf ->
-    [insertOpCF cf (nodeKey bn) bn]
-      <> [deleteOpCF cf (TipKey bn.header.prev) | not genesis]
-      <> [insertOpCF cf (TipKey (headerHash bn.header)) ()]
+storeOps c bn =
+  [write (headerKeyBytes h) (nodeBytes bn)]
+    <> [del (tipKeyBytes bn.header.prev) | not genesis]
+    <> [write (tipKeyBytes h) B.empty]
   where
+    h = headerHash bn.header
     genesis = bn.height == 0
+    write = maybe R.Put R.PutCF c.cf
+    del = maybe R.Del R.DelCF c.cf
+
+-- | The key of the node of a header: @0x90@ and the 32 bytes of the hash,
+-- as 'Serialize' writes a t'BlockHash'.
+headerKeyBytes :: BlockHash -> ByteString
+headerKeyBytes bh = B.cons 0x90 (Short.fromShort bh.get.get)
+
+-- | The key of a tip, as the 'Serialize' instance of t'TipKey' writes it:
+-- @0x94@ and the 32 bytes of the hash. Its value is empty, as @()@ is.
+tipKeyBytes :: BlockHash -> ByteString
+tipKeyBytes bh = B.cons 0x94 (Short.fromShort bh.get.get)
+
+-- | A node as its 'Serialize' instance writes it, in a string of its own
+-- size.
+nodeBytes :: BlockNode -> ByteString
+nodeBytes bn = encodeDirect (serialize bn)
+
+-- | Read a node under a key written by 'headerKeyBytes', or the best block.
+readNode :: ChainDB -> ByteString -> IO (Maybe BlockNode)
+readNode c k =
+  maybe R.get (flip R.getCF) c.cf c.db k >>= \case
+    Nothing -> return Nothing
+    Just bytes -> case decode bytes of
+      Left e -> throwIO (CorruptHeader e)
+      Right bn -> return (Just bn)
+
+-- | A stored node that cannot be read: the database was written by
+-- something else, or damaged. The chain stops rather than guess, as it does
+-- for t'MissingBestBlock'.
+newtype CorruptHeader = CorruptHeader String
+  deriving stock (Eq, Show)
+
+instance Exception CorruptHeader
 
 -- | Run header functions of haskoin-core against the database.
+--
+-- The nodes that the run stores are also kept in memory until it ends, and
+-- read from there: 'connectBlocks' reads the ten parents of every header it
+-- validates, and the parent of the header before it on a test network
+-- (@lastNoMinDiff@ of haskoin-core walks back to the last block of
+-- normal difficulty), and most of those were stored a moment before by the
+-- same run. A node read from the database costs its decoding; one read from
+-- the map costs a lookup. The map holds what one run stores, the headers of
+-- one message at most, and goes with the run. A node never changes once it
+-- is stored, so the map cannot disagree with the database.
 runHeaders ::
   ChainDB -> (forall n. (BlockHeaders n) => n a) -> IO a
-runHeaders c action = case action of HeadersIO r -> r c
+runHeaders c action = do
+  stored <- newIORef Map.empty
+  case action of HeadersIO r -> r Run {store = c, stored}
 
--- | The monad of 'runHeaders': a function of the database to 'IO', written
--- out rather than a @ReaderT@, as the package uses no monad transformer but
+-- | What a run of 'runHeaders' reads and writes: the database, and the nodes
+-- stored since the run began.
+data Run = Run
+  { store :: !ChainDB,
+    stored :: !(IORef (Map BlockHash BlockNode))
+  }
+
+-- | The monad of 'runHeaders': a function of the run to 'IO', written out
+-- rather than a @ReaderT@, as the package uses no monad transformer but
 -- those of conduits. Its instances are the reader monad's, by hand.
-newtype HeadersIO a = HeadersIO (ChainDB -> IO a)
+newtype HeadersIO a = HeadersIO (Run -> IO a)
 
 instance Functor HeadersIO where
   fmap f (HeadersIO r) = HeadersIO (fmap f . r)
@@ -291,16 +354,27 @@ instance Monad HeadersIO where
 
 -- | Read and write headers in the database.
 instance BlockHeaders HeadersIO where
-  addBlockHeader bn = HeadersIO $ \c -> writeBatch c.db (storeOps c bn)
-  getBlockHeader bh =
-    HeadersIO $ \c -> retrieveCommon c.db c.cf (BlockHeaderKey bh)
-  getBestBlockHeader = HeadersIO $ \c ->
-    (retrieveCommon c.db c.cf BestBlockKey) >>= \case
+  addBlockHeader bn = HeadersIO $ \r -> do
+    writeBatch r.store.db (storeOps r.store bn)
+    remember r [bn]
+  getBlockHeader bh = HeadersIO $ \r ->
+    Map.lookup bh <$> readIORef r.stored >>= \case
+      Just bn -> return (Just bn)
+      Nothing -> readNode r.store (headerKeyBytes bh)
+  getBestBlockHeader = HeadersIO $ \r ->
+    readNode r.store bestKeyBytes >>= \case
       Nothing -> throwIO MissingBestBlock
       Just b -> return b
-  setBestBlockHeader bn = HeadersIO $ \c -> insertCommon c BestBlockKey bn
-  addBlockHeaders bns =
-    HeadersIO $ \c -> writeBatch c.db $ concatMap (storeOps c) bns
+  setBestBlockHeader bn = HeadersIO $ \r ->
+    maybe R.put (flip R.putCF) r.store.cf r.store.db bestKeyBytes (nodeBytes bn)
+  addBlockHeaders bns = HeadersIO $ \r -> do
+    writeBatch r.store.db $ concatMap (storeOps r.store) bns
+    remember r bns
+
+-- | Keep nodes just stored in the map of the run.
+remember :: Run -> [BlockNode] -> IO ()
+remember r bns =
+  modifyIORef' r.stored $ \m -> foldl' (\acc bn -> Map.insert (headerHash bn.header) bn acc) m bns
 
 -- | Run header functions of haskoin-core against the database without
 -- writing to it: what they read comes from the database, and what they
@@ -316,7 +390,8 @@ tryHeaders ::
 tryHeaders c action = case (action :: Trial HeadersIO a) of
   Trial t -> case t Pending {nodes = Map.empty, added = [], newBest = Nothing} of
     HeadersIO r -> do
-      (a, p) <- r c
+      stored <- newIORef Map.empty
+      (a, p) <- r Run {store = c, stored}
       return (a, reverse p.added, p.newBest)
 
 -- | What a trial run would have stored.
@@ -396,9 +471,6 @@ data HeadersCheck = HeadersCheck
     fresh :: ![BlockNode]
   }
   deriving stock (Eq, Show)
-
-nodeKey :: BlockNode -> BlockHeaderKey
-nodeKey bn = BlockHeaderKey (headerHash bn.header)
 
 insertCommon ::
   (KeyValue k v, Serialize k, Serialize v) =>

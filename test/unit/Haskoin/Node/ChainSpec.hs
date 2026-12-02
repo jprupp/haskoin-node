@@ -5,7 +5,8 @@ module Haskoin.Node.ChainSpec (spec) where
 
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
-import Control.Monad (forM_, forever, replicateM_, void)
+import Control.Exception (evaluate)
+import Control.Monad (forM, forM_, forever, replicateM_, void)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (DB)
@@ -15,6 +16,7 @@ import Haskoin.Node.Peer.Lock (Lock (..))
 import Haskoin.Node.Test
 import NQE
 import Test.HUnit (assertFailure)
+import System.Mem (getAllocationCounter)
 import Test.Hspec hiding (pending)
 
 data ChainTest = ChainTest
@@ -204,6 +206,7 @@ spec :: Spec
 spec = do
   chainSpec
   referenceSpec
+  costSpec
 
 chainSpec :: Spec
 chainSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
@@ -712,3 +715,43 @@ referenceSpec = describe "headers sync of the reference nodes" $ do
         a <- connectPeer ct "a"
         receiveWithin 10 "first message" a.inbox (\case SendMessage m -> Just (msgType m); _ -> Nothing)
           `shouldReturn` MCSendHeaders
+
+-- | What validating and storing a message of headers costs, as the chain
+-- process does it ('chainRunHeaders' of 'connectBlocks', as
+-- 'Haskoin.Node.Chain.importHeaders' runs it), in bytes allocated for each
+-- header, at three heights of the chain. A cost that grew with the headers
+-- already stored would make the sync of a chain of a million headers
+-- quadratic: the cost at 100,000 headers must be within half of that at
+-- 10,000. The bound on the cost itself fails the store of 2.8.0, which read
+-- each node through the builder of cereal and read again the nodes that
+-- the same message had just stored: about 780 kB a header on Bitcoin's
+-- regtest and 150 kB on Bitcoin Cash's without optimisation (740 and 140
+-- with it), against 210 and 35 now (170 and 25). Bytes allocated do not
+-- depend on the load of the machine, so the margin can be smaller than for
+-- a time. The rest on Bitcoin's regtest is haskoin-core's walk back to the
+-- last block of normal difficulty, up to 143 blocks on this network.
+costSpec :: Spec
+costSpec = describe "cost of a header" $
+  forM_ [(btcRegTest, 300000), (bchRegTest, 50000)] $ \(net, bound) ->
+    it ("is the same at 10,000, 50,000 and 100,000 headers on " <> net.name) $
+      withChainTest net 600 $ \ct -> do
+        t0 <- subtract 200000 <$> nowTimestamp
+        now <- nowTimestamp
+        let hs = mkHeaders net 0 net.genesisHeader t0 100000
+            batches = zip [1 :: Int ..] (chunksOf 2000 hs)
+        costs <- fmap concat . forM batches $ \(i, b) -> do
+          _ <- evaluate (sum (map (.nonce) b))
+          a0 <- getAllocationCounter
+          r <- chainRunHeaders ct.chain (connectBlocks net now b)
+          either (const (return ())) (void . evaluate . length) r
+          a1 <- getAllocationCounter
+          return [(i * 2000, (a0 - a1) `div` fromIntegral (length b)) | i `elem` [5, 25, 50]]
+        (.height) <$> chainGetBest ct.chain `shouldReturn` 100000
+        let at h = maybe 0 id (lookup h costs)
+        -- small projections only: the costs, not the headers
+        costs `shouldSatisfy` (\cs -> length cs == 3 && all ((< bound) . snd) cs)
+        (at 100000, at 10000) `shouldSatisfy` (\(far, near) -> far < near * 3 `div` 2)
+  where
+    chunksOf n xs = case splitAt n xs of
+      ([], _) -> []
+      (a, rest) -> a : chunksOf n rest
