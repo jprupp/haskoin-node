@@ -34,12 +34,13 @@ Time and randomness are inputs of the transitions, never read inside them.
 | Listeners | `withListeners`, one per `Listener` of the configuration | the listening socket: sends `Accepted` |
 | Driven peer | `Haskoin.Node.Peer.drivenSession`, in place of the peer writer on a connection that a machine runs | the socket's write side and the state of the protocol machine of the connection |
 | Chain | `Haskoin.Node.Chain` | the header database, `ChainState` |
-| Router | `Haskoin.Node.peerEvents` | its `Router`: the order of each peer's events |
+| Router | `Haskoin.Node.peerEvents` | its `Router`: the order of each peer's events (no block of the downloader) |
 | Chain events | `Haskoin.Node.chainEvents` | nothing: forwards |
 | Publishers | NQE, one for peer events, one for chain events, the application's | their subscriber lists |
 | Callers | the application: `getData`, `pingPeer`, `sendMessage` | their own request |
 | Downloader | `Haskoin.Node.Download.withDownloader` | the state of the block download machine |
-| Receivers, store workers, validate worker | the same: up to four receivers and four store workers, one validator | the parking of blocks (`Parked`), shared, one transaction per change |
+| Store workers, validator | the same: up to four store workers, one validator | nothing: parked blocks from queues |
+| Download events | the same, a linked thread | nothing: forwards control messages as commands |
 
 ## Peer process
 
@@ -58,7 +59,7 @@ The state in the handle:
 | State | Changed by | How |
 | --- | --- | --- |
 | `remote` (the model) | `sendMessage`; the reader on `version` | one transaction per message: judge and commit |
-| `pending` (allowance) | up: the reader; down: the router | the reader waits for room and counts in one transaction |
+| `pending` (allowance) | up: the reader; down: the router, or the downloader (blocks) | see Allowance |
 | `busy` (reservation) | `reservePeer`, `releasePeer` | one transaction each, rules in `Haskoin.Node.Peer.Lock` |
 | `closing` | `killPeer`; the process as it ends | a flag that only goes from `False` to `True` |
 | `requestLock` | `getData` | held for the whole request |
@@ -150,6 +151,14 @@ invariant is documented on `peerMessageDone` and checked on the router. A
 token in each message, to make a second call impossible, was left out: it
 would change `PeerEvent` for every consumer, for a rule that one place keeps.
 
+A block that the sink of the downloader takes (see Block download) is not
+published, so the router never sees it: its one consumer is the thread of
+the downloader, which gives it back in the transaction that takes its
+command from the queue (`handBack`), or, for the commands left when the
+downloader stops, as it removes its sink. A property of `DownloadSpec`
+checks that no block is handed over twice or lost when peers send blocks
+twice and unasked.
+
 ## Peer manager
 
 `Haskoin.Node.PeerMgr` is a single thread. It is the only writer of the list
@@ -217,6 +226,11 @@ peer. Properties over arbitrary interleavings of three peers check that
 that none past the handshake is dropped. `version` and `verack` are still
 published before `PeerConnected`: they are the handshake itself.
 
+While the downloader runs, the blocks of the connections that the node
+opened do not come this way but through its sink (see Block download): the
+router carries their control traffic only, and a megabyte block no longer
+waits behind the messages of other peers in its one queue.
+
 ## Chain
 
 `Haskoin.Node.Chain` is a single thread, the only writer of `ChainState` and
@@ -250,37 +264,53 @@ the machine. It reads the headers and the application before a step (where
 a block is on the best chain, how far a peer's chain goes) and sends to the
 peers after it.
 
-A message of headers reaches the header chain and this thread at once, and
-the chain may store the headers after the thread looked for them. The last
-block that a peer announced and the chain did not have yet is kept for
-that peer, as Bitcoin Core keeps `hashLastUnknownBlock`, and looked for
+A message of headers or inventory of a peer reaches this thread from the
+events of the node, which the router forwards only after the chain has
+handled it (`chainThen`): a block that a peer shows is then one that the
+chain has stored, if it stores it. It may store it later, as when the
+headers did not connect and the chain asks for the ones between. So the
+last block that a peer announced and the chain did not have yet is kept
+for that peer, as Bitcoin Core keeps `hashLastUnknownBlock`, and looked for
 again each time the best header changes, which the chain says only after
-it stored the header. Without this, a thread that won the race never
+it stored the header. Without either, a thread that looked first never
 learned that the peer had the new block, and never asked for it.
 
-Blocks do not pass through the thread. Receivers read the publisher of the
-peers directly (`peerMgrEvents`), size each block and park it, then tell
-the thread its hash and size in the same transaction; the thread answers
-with which parked block a worker stores or validates, or lets go of. Store
-workers call the application several at a time; one worker validates, in
-order. A parked block is taken by exactly one worker: the take is one
-transaction. Each takes one block at a time from a queue
-that the thread fills, and puts its answer (`Stored`, `Validated`) on the
-queue of commands. The queues of the workers are unbounded, but what is in
-them is counted by the machine against its memory budget, and the machine
-asks for no block that would pass it.
+Blocks do not pass through the router, nor through one thread. While the
+downloader runs, its sink is installed in the peer manager
+(`peerMgrSetBlockSink`, a `BlockSink`). The thread of each connection that
+the node opened (the driven peer) hands every `block`, `cmpctblock` and
+`blocktxn` to the sink, with the payload as it came, in the transaction
+that counts it against the allowance, instead of publishing it, and keeps
+it from its machine (`forMachine`). The reader of the connection has
+already parsed the block, from the bytes it framed and checked once. The
+sink parks the block with its bytes (`park`) and queues its hash and size
+for the downloader, in that one transaction. The downloader answers with
+which parked block a worker stores or validates, or lets go of. Store
+workers call the application several at a time, with the bytes, which are
+not encoded again; one worker validates, in order. A parked block is taken
+by exactly one worker: the take is one transaction. A block that comes
+twice, from one peer or two, is parked once with a count of its copies; the
+downloader lets go of each copy it does not take, and the block stays until
+the one it takes is handed over. Each worker takes one block at a time
+from a queue that the thread fills, and puts its answer (`Stored`,
+`Validated`) on the queue of commands. The queues of the workers are
+unbounded, but what is in them is counted by the machine against its
+memory budget, and the machine asks for no block that would pass it.
 
-While it runs, a flag in the `Shared` of the drivers (`peerMgrSetFetching`)
-tells each connection that the node opened to keep its blocks from its
-machine (`forMachine`). The flag is read once per message by the thread of
-the connection; the downloader starts reading the peers' events before it
-sets the flag, and the machine of a connection that a peer opened never
-consults it.
+The sink is read once per message by the thread of the connection. The
+downloader installs it once it has subscribed to the node's events (what
+the sink queues waits for its thread), and removes it as it stops, flushing its queue of commands
+and giving back the allowance of what was left there. The machine of a
+connection that a peer opened never consults the sink.
 
-The thread reads the node's events through its own subscription, which is
-unbounded like every NQE subscription; it does no IO but sends and reads of
-headers per event, so it keeps up. It does not take part in the allowance
-of pending messages: the router hands each message back.
+What the machine needs besides blocks (a peer came or went, its headers,
+inventory, `notfound`, `sendcmpct`) comes from the events of the node, after
+the router and the chain, through a thread of the downloader that only
+forwards them as commands. Its subscription is unbounded like every NQE
+subscription; the downloader does no IO but sends and reads of headers per
+event, so it keeps up. It does not count down the allowance of those
+messages: the router does. It takes the peers that were online before it
+subscribed from the peer manager (`getPeers`) as it starts, and each once.
 
 Properties of the machine over a simulated network of peers that stall,
 leave, withhold blocks and lie about their chains check that every block is

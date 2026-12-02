@@ -143,6 +143,17 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **Blocks of the download bypass the router.** While `Haskoin.Node.Download`
+  runs, each connection that the node opened hands its blocks, compact
+  blocks and `blocktxn` to the sink of the downloader (`BlockSink`,
+  `peerMgrSetBlockSink`, replacing `peerMgrSetFetching`) in the transaction
+  that counts its allowance; they are not published. The reader parses the
+  block once, from a payload whose checksum it checks once (it was checked
+  twice and copied), and `store` of `DownloadConfig` takes the bytes as the
+  peer sent them: `BlockHeight -> Block -> ByteString -> IO ()`. The pool of
+  receivers, which encoded every block again to size it, is gone. A block
+  sent twice is parked once with a count of its copies. Measured in
+  [docs/block-download.md](docs/block-download.md#measured).
 - **The address manager of the reference nodes.** The addresses the node
   finds are kept by `Haskoin.Network.AddrMan` of haskoin-core (one manager of
   the family of the network, its generators and secret key from the entropy
@@ -168,7 +179,7 @@ network and what it does not.
   plain functions with their instances written out; the package no longer
   depends on `transformers`.
 - **The block download takes the blocks of the connections the node
-  opened.** While it runs (`peerMgrSetFetching`), their blocks, compact
+  opened.** While it runs (`peerMgrSetBlockSink`), their blocks, compact
   blocks, `blocktxn` and the blocks of a `notfound` go to it and not to the
   protocol machine (`forMachine` takes a flag); it stores the header of a
   compact block before the block, and forgets the requests of a block marked
@@ -212,6 +223,15 @@ network and what it does not.
   `ChainInvalidated` and `ChainReconsidered`.
 
 ### Fixed
+- The block download found while measuring it: it ignored the peers that were
+  online before it started, and asked nobody for anything; it took a peer's
+  headers before the chain had stored them, so that with a chain of more
+  than 2000 headers it never learned where the peer's chain ended (headers
+  and inventory now come from the node's events, after the chain); and a
+  block that came twice could be stored never, the second copy deleting the
+  first while it waited for a worker. A property of `DownloadSpec` checks
+  that every block is handed over once from peers that send blocks twice and
+  unasked.
 - On Bitcoin Cash, a peer that announces an unknown block with an inventory
   message is asked for headers every time, as Bitcoin Cash Node asks
   (`askAnnouncer` of `Haskoin.Node.Chain`). The limit of one request in

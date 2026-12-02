@@ -428,6 +428,9 @@ passed `blockMutation`: its transactions hash to the Merkle root of its header,
 and its witness data matches its coinbase when the node knows its parent.
 Nothing else about it is checked, and a transaction in an `MTx` message is not
 checked at all.
+While `Haskoin.Node.Download` runs, the blocks, compact blocks and `blocktxn`
+of the connections that the node opened go to it and are not published; see
+[Downloading the chain](#downloading-the-chain).
 
 "In sync" means the best header is less than two hours old, has at least the
 minimum chain work of the network, and no peer is left to sync from.
@@ -742,8 +745,9 @@ every peer that the node connected to, and hands them to the program. It
 has two modes, and the program switches between them:
 
 - **Bulk**, to catch up: each block goes to the `store` function the
-  moment it arrives, with its height, in any order. The program keeps it in
-  its own files and indexes it later.
+  moment it arrives, with its height and the bytes the peer sent, in any
+  order. The program writes those bytes to its own files as they are, and
+  indexes the block later.
 - **Tip**, once the program is close to the best header: blocks go to the
   `acceptBlock` of the application in the order of the chain, as the
   reference node connects them, and new blocks come as compact blocks.
@@ -751,7 +755,12 @@ has two modes, and the program switches between them:
 ```haskell
 import Haskoin.Node.Download
 
-download :: NodeConfig -> Node -> ApplicationFor -> (BlockHeight -> Block -> IO ()) -> IO ()
+download ::
+  NodeConfig ->
+  Node ->
+  ApplicationFor ->
+  (BlockHeight -> Block -> ByteString -> IO ()) ->
+  IO ()
 download cfg node app keep =
   withDownloader dcfg $ \dl -> do
     -- ... wait until the program is within a few blocks of the best header
@@ -765,6 +774,7 @@ download cfg node app keep =
           net = cfg.net,
           application = app,
           store = keep,
+          workers = 0,
           downloadParams = params cfg.net,
           startMode = Bulk,
           logger = cfg.logger

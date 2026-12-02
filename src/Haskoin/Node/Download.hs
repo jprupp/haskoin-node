@@ -197,7 +197,7 @@ data Downloader = Downloader
   }
 
 -- | What reaches the thread of the machine. A block itself does not: it
--- waits in the parking ('Parking') and only its hash and size come here.
+-- waits in the parking (@Parking@) and only its hash and size come here.
 data Command
   = CmdMode !Mode
   | CmdTip
@@ -229,7 +229,7 @@ handBack = \case
 
 -- | A block that arrived and is not yet handed over or let go of.
 data Parked = Parked
-  { -- | the sweep of the parking when it came ('sweepParked')
+  { -- | the sweep of the parking when it came (@sweepParked@)
     sweepNo :: !Int,
     -- | how many arrivals of it the thread of the machine has not decided
     -- on yet: a peer may send a block twice, or two peers the same block,

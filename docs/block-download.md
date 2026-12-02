@@ -197,8 +197,8 @@ half an interval per other peer, 288, and 3 compact blocks per block.
 ## What it does not do
 
 - **Only the connections that the node opened are used.** While the
-  downloader runs, their blocks are kept from their protocol machines
-  (`peerMgrSetFetching`). A connection that a peer opened is run whole by
+  downloader runs, their blocks go to its sink and not to their protocol
+  machines (`peerMgrSetBlockSink`). A connection that a peer opened is run whole by
   the protocol machine of the reference node, which takes the blocks of
   that peer itself.
 - **The best header chain is held in memory** from the lowest block the
@@ -218,13 +218,58 @@ half an interval per other peer, 288, and 3 compact blocks per block.
 ## Threads
 
 A block goes from the peer to the application without passing through one
-thread: the thread that reads a peer parses and checks it, a pool of
-receivers sizes and parks it, and a pool of workers stores it. The thread
-of the machine sees only hashes and sizes, and decides.
+thread. The reader of each connection frames the message, checks its
+checksum once and parses the block from the payload, sharing its memory.
+The thread of the connection hands the block, with those bytes, to the sink
+of the downloader (`BlockSink`) in the transaction that counts it against
+the peer's allowance; the sink parks it. A pool of workers stores it, and
+`store` gets the bytes as the peer sent them, so a program that writes
+blocks to files does not encode them again. The thread of the machine sees
+only hashes and sizes, and decides. Blocks are not published to the node's
+events while the downloader runs, so the router of the node, one thread for
+every peer, carries only control traffic: headers, inventory, `notfound`,
+pings. Concurrency and the allowance are described in
+[concurrency.md](concurrency.md#block-download).
 
 ## Measured
 
-See the report of the branch, and `Haskoin.Node.Download.RegtestSpec`: the
-regtest tests time a download of 2000 blocks from one, two and three nodes
-in local containers. That measures the machinery, not a network: the
-containers answer in microseconds and share the CPU with the node.
+The test "Bulk download measured" of `Haskoin.Node.Download.RegtestSpec`
+times a bulk download of a generated chain from one to several nodes in
+local containers (`HASKOIN_NODE_MEASURE=BLOCKS:KB:PEERS`, three nodes to a
+container). Run it on the release build: `haskell-dev` builds without
+optimisation. It measures the machinery, not a network: the nodes answer
+at once from their files and share the CPU with the program.
+
+Bitcoin Core, 1,800 blocks of about 200 kB (373 MB), a machine of 24 cores
+otherwise idle, blocks a second and MB a second:
+
+| Peers | Before, default RTS | Now, default RTS | Now, `+RTS -A16m -qn4` |
+| --- | --- | --- | --- |
+| 1 | 170 (33.3) | 183 (36.0) | 263 (51.7) |
+| 2 | 263 (51.7) | 276 (54.2) | 397 (77.9) |
+| 3 | 328 (64.4) | 339 (66.5) | 466 (91.4) |
+| 4 | | | 498 (97.8) |
+| 6 | | | 509 (99.9) |
+
+"Before" is the downloader that took blocks from the publisher of the
+peers through receivers that encoded each block again to size it. The
+router was never the limit: it spent 1.3 s over three whole downloads. What
+the eventlog shows now, with six peers: each reader is busy 22 to 31% of
+the time, the thread of the machine 11%, the store workers 2% each, the
+router and the chain nothing. No thread of the node is saturated.
+
+**The next limit is allocation and the collector.** The program allocates
+about 48 bytes for each byte of block it receives, and the collector of
+GHC stops every thread to collect: with the default settings it took half
+of the time of a download from three peers, and with six peers its CPU
+time equals that of all the other threads. A program that downloads should
+run with a larger allocation area and fewer collector threads than
+capabilities (`+RTS -A16m -qn4`), which gave 40% more blocks a second;
+allocating less for each block is the work that would lift the limit.
+
+**With small blocks, the thread of the machine is next.** For blocks of
+5 kB the download reaches 4,000 to 7,700 blocks a second, with the thread
+of the machine 50 to 60% busy. Its cost for a block grows with the peers
+(27, 74 and 162 µs a block with one, three and six peers that answer at
+once): it walks the window from the last block in common for each request
+and goes through the flights of each peer.
