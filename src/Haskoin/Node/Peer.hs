@@ -39,7 +39,7 @@
 --   work, but anyone can attach other transactions to it. The check is
 --   "Haskoin.Node.Block", the same as Bitcoin Core runs on every block it
 --   receives. It is done here, once, so that 'getBlocks', 'getData' and the
---   'PeerMessage' events all see only blocks that passed it.
+--   v'PeerMessage' events all see only blocks that passed it.
 --
 -- * Every message on its way out is judged first by a model of the node at
 --   the other end ("Haskoin.Node.Peer.Remote"). One that the node would
@@ -54,7 +54,7 @@
 --
 -- A peer process is two threads: the writer, which takes commands from the
 -- mailbox and writes them to the socket, and the reader, which reads the
--- socket and publishes what it reads. Other threads touch the 'Peer' handle:
+-- socket and publishes what it reads. Other threads touch the t'Peer' handle:
 -- whoever sends messages, the router of "Haskoin.Node", and requests. Each
 -- piece of state is changed in one place or in one transaction:
 --
@@ -160,7 +160,7 @@ data Conduits = Conduits
     outboundConduit :: ConduitT ByteString Void IO ()
   }
 
--- | A function that opens a connection, passes its 'Conduits' to the given
+-- | A function that opens a connection, passes its t'Conduits' to the given
 -- action, and closes the connection when the action returns.
 type WithConnection = (Conduits -> IO ()) -> IO ()
 
@@ -179,7 +179,7 @@ data PeerConfig = PeerConfig
     -- | look up a block header that the node has stored, or give 'Nothing'.
     -- A block from the peer is checked against its parent's height, to know
     -- whether its witness data must match the commitment in its coinbase
-    -- (see 'witnessCheck'). "Haskoin.Node" passes 'Haskoin.Node.chainGetBlock'.
+    -- (see 'witnessCheck'). "Haskoin.Node" passes 'Haskoin.Node.Chain.chainGetBlock'.
     -- A function that always gives 'Nothing' still checks the Merkle root of
     -- every block, but not its witness data.
     lookupBlock :: !(BlockHash -> IO (Maybe BlockNode)),
@@ -237,7 +237,7 @@ instance Exception PeerException
 -- | Mailbox for a peer. Peers are compared by their mailbox, and shown by their
 -- label.
 data Peer = Peer
-  { -- | send 'PeerMessage's to the peer process here
+  { -- | send t'PeerMessage's to the peer process here
     mailbox :: !(Mailbox PeerMessage),
     -- | events from this peer are published here
     pub :: !(Publisher PeerEvent),
@@ -292,7 +292,7 @@ data PeerMessage
     -- connection; dropped by a connection that has none
     Tell !Notice
 
--- | A 'Peer' handle for a configuration and the mailbox of its process,
+-- | A t'Peer' handle for a configuration and the mailbox of its process,
 -- with a free lock, no pending messages, the model of the configuration, and
 -- no request.
 --
@@ -368,7 +368,7 @@ maxPendingMessages = 16
 -- | Tell the peer process that the node has finished handling one of the
 -- messages that it published, so that it may read another one.
 --
--- Call it exactly once for each 'PeerMessage', from one consumer of the
+-- Call it exactly once for each v'PeerMessage', from one consumer of the
 -- events of the peer: in a node, the router of "Haskoin.Node" does, and the
 -- machine it runs ("Haskoin.Node.Router") disposes of every message exactly
 -- once. A second call for the same message would let the peer get one more
@@ -386,7 +386,7 @@ peerMessageDone = atomically . peerMessageDoneSTM
 peerMessageDoneSTM :: Peer -> STM ()
 peerMessageDoneSTM p = modifyTVar' p.pending (max 0 . subtract 1)
 
--- | Run peer process in current thread. The 'Peer' must be the one that
+-- | Run peer process in current thread. The t'Peer' must be the one that
 -- 'newPeer' built with the mailbox of this inbox.
 --
 -- Opens the connection, then reads and publishes messages from the peer while
@@ -508,7 +508,7 @@ data Framed
 -- process and a tick every 100 ms, the pace of the sending loop of the
 -- reference nodes, gives each to the machine ('advance'), writes what the
 -- machine sends, and tells the peer manager what it reports. A message of
--- the peer is published as a 'PeerMessage' after the machine has answered
+-- the peer is published as a v'PeerMessage' after the machine has answered
 -- it, under the same allowance as on any connection, except the blocks of a
 -- connection that this node opened while the block download runs: those
 -- go to its sink ('BlockSink'), with their payload, under the same
@@ -924,7 +924,7 @@ getTxs net time p ths =
       | otherwise = InvTx
     ivs = map (InvVector c . (.get)) ths
 
--- | Request transactions and/or blocks from peer. Return 'Nothing' if any
+-- | Request transactions and\/or blocks from peer. Return 'Nothing' if any
 -- single inventory fails to be retrieved, if they come out of order, if the
 -- peer disconnects, or if timeout is reached.
 --

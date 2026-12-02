@@ -9,7 +9,7 @@
 -- The life of a connection to a peer, as an explicit state machine: the
 -- handshake, then keeping the peer alive with pings, then disconnecting.
 --
--- "Haskoin.Node.PeerMgr" keeps a 'PeerState' for every connection. It feeds
+-- "Haskoin.Node.PeerMgr" keeps a t'PeerState' for every connection. It feeds
 -- 'stepPeer' what happens (a message arrived, a pong came back, the clock
 -- ticked) and carries out the 'PeerAction's that come back.
 --

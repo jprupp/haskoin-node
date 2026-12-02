@@ -168,22 +168,22 @@ data NetGroup
   | -- | other addresses that are not routable
     UnroutableGroup
   | -- | an IPv4 address, or an IPv6 address that carries one, by its first
-    -- two bytes (a /16)
+    -- two bytes (a \/16)
     IPv4Group !Word8 !Word8
-  | -- | another IPv6 address, by its first four bytes (a /32), or its first
-    -- four and a half for Hurricane Electric (a /36)
+  | -- | another IPv6 address, by its first four bytes (a \/32), or its first
+    -- four and a half for Hurricane Electric (a \/36)
     IPv6Group ![Word8]
   deriving stock (Eq, Ord, Show)
 
 -- | The network group of an address, as @NetGroupManager::GetGroup@ in
 -- Bitcoin Core 32.1 forms it without an AS map. The port does not count.
 --
--- IPv4 addresses are grouped by /16. So are IPv6 addresses that carry an
+-- IPv4 addresses are grouped by \/16. So are IPv6 addresses that carry an
 -- IPv4 address, by that address: IPv4-mapped (@::ffff:0:0\/96@), NAT64
 -- (@64:ff9b::\/96@), SIIT (@::ffff:0:0:0\/96@), 6to4 (@2002::\/16@) and
 -- Teredo (@2001::\/32@, with the bits of the address inverted). Hurricane
--- Electric (@2001:470::\/32@) is grouped by /36, and the rest of IPv6 by
--- /32.
+-- Electric (@2001:470::\/32@) is grouped by \/36, and the rest of IPv6 by
+-- \/32.
 netGroup :: SockAddr -> NetGroup
 netGroup = \case
   SockAddrInet _ h -> v4 (hostAddressToTuple h)

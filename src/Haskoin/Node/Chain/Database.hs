@@ -8,7 +8,7 @@
 --
 -- Storage of block headers in RocksDB, for "Haskoin.Node.Chain".
 --
--- Headers are stored as 'BlockNode' values in the configured column family, or
+-- Headers are stored as t'BlockNode' values in the configured column family, or
 -- the default one, under keys starting with byte @0x90@. The best block is
 -- stored under key @0x91@ and a data version under key @0x92@. The blocks
 -- that the application marked invalid are under @0x93@, and the tips of the

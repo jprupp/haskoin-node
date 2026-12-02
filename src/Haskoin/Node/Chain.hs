@@ -81,7 +81,7 @@
 --   proof of work, not the longest or the first seen, as in every Bitcoin
 --   implementation.
 --
--- * __"Synced" has to be earned.__ Recent headers alone do not prove much: a
+-- * __\"Synced\" has to be earned.__ Recent headers alone do not prove much: a
 --   peer can feed a cheap chain with fresh timestamps. The chain only counts as
 --   synced once its work reaches the network's minimum chain work, the same
 --   guard Bitcoin Core uses before leaving initial block download. Applications
@@ -1126,13 +1126,13 @@ chainGetBlock ch bh = withDB ch (getBlockHeader bh)
 chainGetBest :: Chain -> IO BlockNode
 chainGetBest ch = withDB ch getBestBlockHeader
 
--- | Get ancestor of 'BlockNode' at 'BlockHeight' from chain process. Returns
+-- | Get ancestor of t'BlockNode' at 'BlockHeight' from chain process. Returns
 -- 'Nothing' if the height is above that of the node.
 chainGetAncestor ::
   Chain -> BlockHeight -> BlockNode -> IO (Maybe BlockNode)
 chainGetAncestor ch h bn = withDB ch (getAncestor h bn)
 
--- | Get parents of 'BlockNode' starting at 'BlockHeight' from chain process.
+-- | Get parents of t'BlockNode' starting at 'BlockHeight' from chain process.
 -- The result is in ascending order, from the block at the given height up to
 -- the parent of the given node, which is not included.
 chainGetParents ::
@@ -1162,7 +1162,7 @@ chainPeerConnected ch p = ChainPeerConnected p `send` ch.mailbox
 chainPeerDisconnected :: Chain -> Peer -> IO ()
 chainPeerDisconnected ch p = ChainPeerDisconnected p `send` ch.mailbox
 
--- | Is given 'BlockHash' in the main chain?
+-- | Is given t'BlockHash' in the main chain?
 chainBlockMain :: Chain -> BlockHash -> IO Bool
 chainBlockMain ch bh = do
   best <- chainGetBest ch

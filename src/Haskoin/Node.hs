@@ -27,7 +27,7 @@
 --   as inventory, and polls peers when it has heard nothing for a while.
 --
 -- Everything that happens is published as a 'NodeEvent' to the 'Publisher'
--- given in 'NodeConfig'. Subscribe to it to learn about new best blocks, peers
+-- given in t'NodeConfig'. Subscribe to it to learn about new best blocks, peers
 -- connecting and disconnecting, and every message received from an online
 -- peer, such as inventory announcements, blocks and transactions. A
 -- subscription is an unbounded queue: the node does not wait for a slow
@@ -96,7 +96,7 @@
 --   'withPublisher' $ \\pub ->
 --   'withSubscription' pub $ \\events -> do
 --     let cfg =
---           'NodeConfig'
+--           v'NodeConfig'
 --             { maxPeers = 8,
 --               db = db,
 --               cf = Nothing,
@@ -109,11 +109,15 @@
 --               maxPeerLife = 48 * 3600,
 --               connect = 'withConnection',
 --               logger = logger,
---               permissions = mempty
+--               permissions = mempty,
+--               listen = [],
+--               maxInbound = 0,
+--               v2Transport = True,
+--               application = 'noApplication' btc
 --             }
 --     'withNode' cfg $ \\node -> forever $
 --       'receive' events >>= \\case
---         'ChainEvent' ('ChainBestBlock' bn) -> print bn.height
+--         v'ChainEvent' ('ChainBestBlock' bn) -> print bn.height
 --         _ -> return ()
 -- @
 --
@@ -199,7 +203,7 @@ import Network.Socket (SockAddr)
 
 -- | General node configuration. Passed to 'withNode'.
 --
--- Connecting is a parameter ('connect') rather than hard-wired so that tests can
+-- Connecting is a parameter (@connect@) rather than hard-wired so that tests can
 -- plug in simulated peers, and deployments can route through a proxy.
 data NodeConfig = NodeConfig
   { -- | maximum number of connected peers allowed
@@ -245,7 +249,7 @@ data NodeConfig = NodeConfig
     -- connection
     listen :: ![Listener],
     -- | the most peers that may be connected to this node at a time, next
-    -- to the 'maxPeers' that it connects to; see "Haskoin.Node.Eviction"
+    -- to the @maxPeers@ that it connects to; see "Haskoin.Node.Eviction"
     -- for what happens when they are all taken
     maxInbound :: !Int,
     -- | on Bitcoin, the encrypted transport of BIP 324 (@-v2transport@ of
@@ -269,7 +273,7 @@ data Node = Node
     chain :: !Chain
   }
 
--- | Events published by the node to the 'Publisher' in 'NodeConfig'.
+-- | Events published by the node to the 'Publisher' in t'NodeConfig'.
 data NodeEvent
   = -- | something happened to the header chain, such as a new best block
     ChainEvent !ChainEvent
@@ -461,7 +465,7 @@ peerEvents ch mgr input output = go R.newRouter
 
 -- | Launch node process in the foreground.
 --
--- Start the chain and the peer manager in background threads, pass a 'Node'
+-- Start the chain and the peer manager in background threads, pass a t'Node'
 -- handle to the given action, and stop everything when the action returns. If
 -- any component fails, the exception is re-thrown in the calling thread.
 withNode ::

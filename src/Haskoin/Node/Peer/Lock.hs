@@ -20,11 +20,11 @@
 --   could clear. A task that released a peer it did not hold, by mistake or
 --   after its own reservation had already ended, would free the peer in the
 --   middle of another task's conversation. Here a peer is 'Free' or held by an
---   'Owner', and 'release' only succeeds for the holder.
+--   t'Owner', and 'release' only succeeds for the holder.
 --
 -- * __Pure and polymorphic.__ The transitions are plain functions over any
 --   owner type with equality, so the rules can be tested with integers.
---   "Haskoin.Node.Peer" keeps a 'Lock' 'Owner' in each 'Haskoin.Node.Peer.Peer'
+--   "Haskoin.Node.Peer" keeps a 'Lock' t'Owner' in each 'Haskoin.Node.Peer.Peer'
 --   and applies them atomically.
 module Haskoin.Node.Peer.Lock
   ( Lock (..),

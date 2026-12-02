@@ -15,7 +15,7 @@
 -- together with transactions of its choice. Nothing else stops it.
 --
 -- 'blockMutation' is the check that catches this. It is a port of
--- @IsBlockMutated@ in Bitcoin Core 32.1 (@src/validation.cpp@), which Core
+-- @IsBlockMutated@ in Bitcoin Core 32.1 (@src\/validation.cpp@), which Core
 -- runs on every block a peer sends before it does anything else with it. A
 -- block that fails it is called mutated.
 --
@@ -102,7 +102,7 @@ data WitnessCheck
 
 -- | Height of the first block whose witness data is checked, on networks
 -- with SegWit. The values are @consensus.SegwitHeight@ in the chain
--- parameters of Bitcoin Core 32.1 (@src/kernel/chainparams.cpp@). Networks
+-- parameters of Bitcoin Core 32.1 (@src\/kernel\/chainparams.cpp@). Networks
 -- without SegWit, and networks this module does not know, give 'Nothing'.
 segWitHeight :: Network -> Maybe BlockHeight
 segWitHeight net
@@ -211,7 +211,7 @@ witnessCommitment tx =
 -- 'buildMerkleRoot' refuses a mutated tree without giving its root, and
 -- @CheckBlock@ in Core compares the root first (@bad-txnmrklroot@) and only
 -- then looks at the flag (@bad-txns-duplicate@); the witness root of
--- 'witnessMutation' ignores the flag, as @BlockWitnessMerkleRoot@ does. The
+-- @witnessMutation@ ignores the flag, as @BlockWitnessMerkleRoot@ does. The
 -- port of @ComputeMerkleRoot@ that haskoin-core 4.0.0 holds, which gives
 -- both, is not exported. A pair costs its hash and nothing else, through
 -- 'doubleSHA256Pair'.

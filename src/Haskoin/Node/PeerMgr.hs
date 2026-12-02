@@ -76,7 +76,7 @@
 --   none.
 --
 -- * __Silence is failure.__ A peer that sends nothing, or ignores a ping, for
---   longer than 'timeout' is dropped. Waiting for a peer that has gone away
+--   longer than @timeout@ is dropped. Waiting for a peer that has gone away
 --   would stall whatever was waiting on it.
 --
 -- * __A dropped peer is gone at once.__ A peer told to disconnect is no longer
@@ -98,7 +98,7 @@
 --
 -- * __One connection per network group.__ Addresses that the node learned are
 --   picked at random, and at most one connection is open to each network group
---   (a /16 of IPv4, a /32 of IPv6; see 'Haskoin.Node.Address.netGroup'), as in
+--   (a \/16 of IPv4, a \/32 of IPv6; see 'Haskoin.Node.Address.netGroup'), as in
 --   Bitcoin Core. One operator with one block of addresses can then hold one
 --   slot, not all of them. Configured peers are exempt: the operator chose
 --   them.
@@ -375,7 +375,7 @@ data PeerMgrMessage
 
 -- | A connection to a peer.
 --
--- Peers are compared for equality by their 'Peer' handle, and ordered by the
+-- Peers are compared for equality by their t'Peer' handle, and ordered by the
 -- median of their recent ping times, so that sorting a list puts the fastest
 -- peers first. Peers without any ping measurement sort as if their median ping
 -- were 60 seconds.
@@ -562,7 +562,7 @@ dispatch mgr = \case
     -- node and pings by itself: the clock of the peer manager only sees
     -- to it that a connection that was told to close does.
     -- On a connection that a peer opened, the timers are those of the
-    -- machine alone. On one that this node opened, 'timeout' still rules:
+    -- machine alone. On one that this node opened, @timeout@ still rules:
     -- the clock asks the machine for a ping and drops a peer that is late.
     leaving <- maybe False (isLeaving . (.state)) <$> getOnlinePeer mgr p
     when (p.chained || leaving) $ peerInput mgr p (Tick now nonce)

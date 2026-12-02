@@ -133,7 +133,7 @@ data Entry = Entry
 -- ones that may make room for a new address, and when the configured peers
 -- and seeds were last loaded.
 --
--- The counts and the index are kept in step with the entries by 'putEntry',
+-- The counts and the index are kept in step with the entries by @putEntry@,
 -- through which every change goes, so that learning an address never scans
 -- the book.
 data AddressBook a = AddressBook

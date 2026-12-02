@@ -1,4 +1,4 @@
--- | Logging to standard error. A 'Logger' is a plain value carried in
+-- | Logging to standard error. A t'Logger' is a plain value carried in
 -- configuration records, so code that logs only needs 'IO'.
 --
 -- The node used to log through a logging monad transformer. That forced every
@@ -70,7 +70,7 @@ withLogger level go =
 withSource :: Text -> Logger -> Logger
 withSource source logger = logger {source}
 
--- | Log a message at a level, if the level is at least that of the 'Logger'.
+-- | Log a message at a level, if the level is at least that of the t'Logger'.
 -- Lines look like monad-logger's: @[Info#Chain] message@.
 logAt :: LogLevel -> Logger -> Text -> IO ()
 logAt l logger msg =
