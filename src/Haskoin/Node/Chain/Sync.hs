@@ -50,7 +50,8 @@
 --   cannot keep the node from hearing about new blocks. At most one such
 --   request is in flight per peer ('mayAsk'): a request counts as answered
 --   when the peer sends headers that connect, or none, and expires after
---   'headersResponseTime'.
+--   'headersResponseTime'. Bitcoin Cash Node has no such limit, and the
+--   chain does not apply it to announcements on Bitcoin Cash.
 --
 -- * __Pure and polymorphic.__ The rules are plain functions on a value, over
 --   any peer type with equality, so they can be tested exhaustively with

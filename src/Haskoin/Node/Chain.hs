@@ -44,7 +44,8 @@
 --   the peer sends an inventory message instead, or headers that do not
 --   connect. Either way the node asks that peer for headers: at once if
 --   another peer holds the turn, as Bitcoin Core does, with at most one
---   request in flight per peer, and again when its turn comes. Ignoring these
+--   request in flight per peer (at once always on Bitcoin Cash, as Bitcoin
+--   Cash Node does), and again when its turn comes. Ignoring these
 --   left the chain stuck at an old height until the peer reconnected.
 --
 -- * __Quiet means poll.__ If no headers are requested or received for
@@ -625,15 +626,22 @@ processAnnouncement ch p bhs = do
     askAnnouncer ch p
 
 -- | Ask a peer for headers at once, because it told the node about blocks
--- the node does not have, unless it is the syncing peer, whose request is
--- outstanding, or a request to it is in flight already (see 'mayAsk'). The
--- peer stays queued for its turn as well.
+-- the node does not have. Under the rules of Bitcoin Core, not if it is the
+-- syncing peer, whose request is outstanding, or if a request to it is in
+-- flight already (see 'mayAsk', @MaybeSendGetHeaders@). Bitcoin Cash Node
+-- keeps no time of its requests, and answers every announcement of an
+-- unknown block with a @getheaders@ (@ProcessMessage@, @INV@): a request
+-- that a peer never answered, such as the one sent when it connected while
+-- it was in its initial block download, which Bitcoin Cash Node ignores,
+-- does not hold back the next one. The peer stays queued for its turn as
+-- well.
 askAnnouncer :: Chain -> Peer -> IO ()
 askAnnouncer ch p = do
   now <- getCurrentTime
   s <- (.sync) <$> readTVarIO ch.state
   let syncing = fmap fst (syncingPeer s) == Just p
-  when (not syncing && mayAsk now p s) $ do
+      bchn = rulesOf ch.config.net == BchnRules
+  when (bchn || (not syncing && mayAsk now p s)) $ do
     best <- withDB ch getBestBlockHeader
     logDebug ch.config.logger ("Asking announcing peer for headers: " <> p.label)
     sendGetHeaders ch now p best

@@ -211,6 +211,25 @@ network and what it does not.
 - `HeadersOutcome` has `HeadersMarked`, and `ChainEvent` has
   `ChainInvalidated` and `ChainReconsidered`.
 
+### Fixed
+- On Bitcoin Cash, a peer that announces an unknown block with an inventory
+  message is asked for headers every time, as Bitcoin Cash Node asks
+  (`askAnnouncer` of `Haskoin.Node.Chain`). The limit of one request in
+  flight per peer, which is Bitcoin Core's, kept the node from asking a peer
+  whose first request it had ignored in its initial block download, for two
+  minutes.
+- `minFeeRate` of `nullApplication` and of the application in memory is 0,
+  the minimum of a mempool that has room (`GetMinFee`): the node raises it
+  to the relay minimum of the reference node for its `feefilter`, as the
+  reference nodes do. At 1000 it was rounded to 959 or 1055 on Bitcoin, and
+  up to 1071 one time in three on Bitcoin Cash, and the peers kept the
+  transactions that pay the minimum from the node.
+- The downloader missed a block at the tip when it read the peer's headers
+  before the header chain had stored them: the peer was never known to have
+  the block, and nobody was asked for it. The last unknown block that each
+  peer announced is now looked for again when the best header changes
+  (`hashLastUnknownBlock` of Bitcoin Core).
+
 ## [2.8.0] - Unreleased
 
 Needs haskoin-core 4, and GHC 9.10 or later with it. The protocol machines

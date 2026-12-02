@@ -315,6 +315,11 @@ data Loop = Loop
     nextId :: !Int,
     -- | the best block each peer showed
     peerBest :: !(Map Int BlockNode),
+    -- | the last block each peer announced that the chain did not have
+    -- yet (@hashLastUnknownBlock@): the header sync and this thread read
+    -- the same message at once, and the header may be stored after this
+    -- thread looked for it
+    lastUnknown :: !(Map Int BlockHash),
     -- | the best header the machine was told
     bestSeen :: !BlockNode,
     -- | compact blocks being rebuilt, by peer and hash
@@ -436,7 +441,7 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
           <> ", "
           <> show (length have)
           <> " blocks already stored"
-      let loop0 = Loop d1 [] 0 Map.empty best Map.empty Map.empty 0
+      let loop0 = Loop d1 [] 0 Map.empty Map.empty best Map.empty Map.empty 0
       -- The peers that were online before the downloader subscribed to
       -- their events: their 'PeerConnected' is gone. Those that come
       -- online now are announced again through the subscription, and
@@ -546,6 +551,7 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
               st1
                 { peerIds = filter ((/= p) . fst) st1.peerIds,
                   peerBest = Map.delete i st1.peerBest,
+                  lastUnknown = Map.delete i st1.lastUnknown,
                   infos = Map.delete i st1.infos,
                   compacts = Map.filterWithKey (\(q, _) _ -> q /= i) st1.compacts
                 }
@@ -620,12 +626,27 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
       -- accepts a header before it fetches the block directly
       st0 <- newBest st00
       chainGetBlock cfg.node.chain h >>= \case
-        Nothing -> return st0
+        -- or after: the block is looked for again when the best header
+        -- changes (@ProcessBlockAvailability@)
+        Nothing -> return st0 {lastUnknown = Map.insert i h st0.lastUnknown}
         Just bn -> case Map.lookup i st0.peerBest of
-          Just old | old.work >= bn.work -> return st0
+          Just old | old.work >= bn.work -> return st0 {lastUnknown = Map.delete i st0.lastUnknown}
           _ -> do
             avail <- availOf bn
-            feed (Availability i avail) st0 {peerBest = Map.insert i bn st0.peerBest}
+            feed
+              (Availability i avail)
+              st0 {peerBest = Map.insert i bn st0.peerBest, lastUnknown = Map.delete i st0.lastUnknown}
+    -- @ProcessBlockAvailability@: the blocks that peers announced before
+    -- the chain had them, now that it may
+    knownNow st0 = do
+      found <- forM (Map.toList st0.lastUnknown) $ \(i, h) -> fmap (i,) <$> chainGetBlock cfg.node.chain h
+      let fresh = Map.fromList (catMaybes found)
+          better i bn = maybe True (\old -> bn.work > old.work) (Map.lookup i st0.peerBest)
+      return
+        st0
+          { peerBest = Map.union (Map.filterWithKey better fresh) st0.peerBest,
+            lastUnknown = st0.lastUnknown `Map.difference` fresh
+          }
     availOf bn = do
       bst <- chainGetBest cfg.node.chain
       common <-
@@ -647,7 +668,7 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
       split <- fromMaybe st0.bestSeen <$> chainGetSplitBlock cfg.node.chain st0.bestSeen bn
       parents <- chainGetParents cfg.node.chain (split.height + 1) bn
       let hs = map (headerHash . (.header)) (parents <> [bn | bn.height > split.height])
-      st1 <- feed (NewChain (fromIntegral split.height) hs) st0 {bestSeen = bn}
+      st1 <- feed (NewChain (fromIntegral split.height) hs) st0 {bestSeen = bn} >>= knownNow
       -- every peer's place along the new chain
       foldr
         ( \(i, pb) k s -> do

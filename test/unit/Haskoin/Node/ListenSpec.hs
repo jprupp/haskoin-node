@@ -1,3 +1,5 @@
+{-# LANGUAGE RecordWildCards #-}
+
 -- | A node that accepts connections: the handshake as the side that listens,
 -- the inbound slots, and the eviction of a peer when they are full. The
 -- peers that connect are scripted and in memory, or a second node through a
@@ -9,7 +11,7 @@ import Control.Concurrent.Async (withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (forM_, forever, replicateM, replicateM_)
+import Control.Monad (forM, forM_, forever, replicateM, replicateM_)
 import Data.ByteString qualified as B
 import Data.Maybe (isJust)
 import Data.Serialize (encode, runGet)
@@ -447,6 +449,37 @@ spec = do
             MTx x -> Just (txHash x)
             _ -> Nothing
         got `shouldBe` txHash tx
+
+    -- The reference nodes send their relay minimum while their mempool has
+    -- room, 100 for Bitcoin Core and 1000 for Bitcoin Cash Node: the
+    -- rounding of the fee filter applies to the minimum of the mempool, 0,
+    -- and the relay minimum comes after it. Rounded up from 1000, the filter
+    -- of Bitcoin Cash is 1071 one time in three, and the peer keeps the
+    -- transactions that pay the minimum from the node; one of twelve peers
+    -- would see it with a probability of 99 in 100.
+    it "asks its peers for every transaction that pays the relay minimum" $
+      forM_ [(btcRegTest, 100), (bchRegTest, 1000)] $ \(network, relayMin) -> do
+        mem <- newMemory network
+        forM_ [noApplication network, memoryApplication mem] $ \app -> do
+          q <- newTQueueIO
+          let cfg c = c {NC.listen = [queueListener q], NC.maxInbound = 16, NC.application = app}
+              -- a peer of version 70013 or later is sent the filter
+              filterOf i = do
+                result <- newEmptyMVar
+                _ <- scripted network q i $ \r -> do
+                  v <- remoteVersion network 0 =<< randomIO
+                  remoteSend r . MVersion $ case v of Version {..} -> Version {version = 70016, ..}
+                  remoteReceiveMatch 10 "the verack of the node" r $ \case
+                    MVerAck -> Just ()
+                    _ -> Nothing
+                  remoteSend r MVerAck
+                  remoteReceiveMatch 10 "the fee filter of the node" r (\case
+                    MFeeFilter (FeeFilter x) -> Just x
+                    _ -> Nothing) >>= putMVar result
+                  hold r
+                within 30 "the scripted peer" (takeMVar result)
+          filters <- withTestNode network [] withConnection cfg $ \_ -> forM [1 .. 12] filterOf
+          (network.name, filters) `shouldBe` (network.name, replicate 12 relayMin)
 
   describe "bytes that are a transaction with a witness on Bitcoin, on Bitcoin Cash" $ do
     -- Bitcoin Cash Node reads the marker of the witness format as a count

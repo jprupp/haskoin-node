@@ -250,6 +250,14 @@ the machine. It reads the headers and the application before a step (where
 a block is on the best chain, how far a peer's chain goes) and sends to the
 peers after it.
 
+A message of headers reaches the header chain and this thread at once, and
+the chain may store the headers after the thread looked for them. The last
+block that a peer announced and the chain did not have yet is kept for
+that peer, as Bitcoin Core keeps `hashLastUnknownBlock`, and looked for
+again each time the best header changes, which the chain says only after
+it stored the header. Without this, a thread that won the race never
+learned that the peer had the new block, and never asked for it.
+
 Blocks do not pass through the thread. Receivers read the publisher of the
 peers directly (`peerMgrEvents`), size each block and park it, then tell
 the thread its hash and size in the same transaction; the thread answers
