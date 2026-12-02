@@ -131,7 +131,7 @@ import Data.Function (on)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isJust)
-import Data.Serialize (Get, decode, encode, get, runGet, runPut)
+import Data.Serialize (Get, decode, encode, get, runGet)
 import Data.String.Conversions (cs)
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -535,7 +535,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
           FromNode KillPeer -> liftIO $ logDebug logger (label <> " disconnecting")
           FromNode (SendMessage m) -> do
             liftIO $ logDebug logger (label <> " sending cmd " <> cs (show (msgType m)))
-            yield (runPut (putMessage net m))
+            yield (encodeMessage net m)
             loop s clock
           FromNode (NotSent m j) -> do
             liftIO . logWarn logger $
@@ -566,7 +566,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
               -- judges the later messages by the handshake it saw.
               f <- p.facts m
               atomically (modifyTVar' p.remote (snd . judge f m))
-            yield (runPut (putMessage net m))
+            yield (encodeMessage net m)
           OutPayload cmd bytes -> do
             liftIO $ logDebug logger (label <> " sending cmd " <> cs (show cmd) <> " as stored")
             yield (framePayload net cmd bytes)
@@ -788,7 +788,7 @@ inPeerConduit PeerConfig {label, net, logger, lookupBlock} = loopForever $ do
 
 -- | Outgoing peer conduit to serialize and send messages.
 outPeerConduit :: (Monad m) => Network -> ConduitT Message ByteString m ()
-outPeerConduit net = awaitForever $ yield . runPut . putMessage net
+outPeerConduit net = awaitForever $ yield . encodeMessage net
 
 -- | Tell a peer to disconnect. The peer process stops at once: messages
 -- queued before may not be sent.

@@ -101,7 +101,7 @@ dummyPeerConnect react count net ad sa f = do
       now <- round <$> getPOSIXTime
       let rmt = NetworkAddress 0 (peerHostAddress sa)
           ver = buildVersion net nonce 0 ad rmt now
-      runPut (putMessage net (MVersion ver)) `send` s
+      encodeMessage net (MVersion ver) `send` s
       runConduit $
         forever (liftIO (receive r) >>= yield)
           .| inc
@@ -109,7 +109,7 @@ dummyPeerConnect react count net ad sa f = do
           .| concatMapC react
           .| outc
           .| awaitForever (liftIO . (`send` s))
-    outc = mapMC $ return . either id (runPut . putMessage net)
+    outc = mapMC $ return . either id (encodeMessage net)
     count_getheaders = \case
       MGetHeaders _ -> atomically (modifyTVar' count (+ 1))
       _ -> return ()
@@ -204,7 +204,7 @@ spec = do
             PeerEvent (PeerDisconnected p') | p == p' -> Just ()
             _ -> Nothing
     it "disconnects a peer that sends the wrong network magic" $ do
-      let bad = runPut (putMessage btc (MPing (Ping 1)))
+      let bad = encodeMessage btc (MPing (Ping 1))
       withTestNodeOpts
         (defOpts allBlocks) {react = reactWhenOnline [Left bad]}
         net

@@ -41,7 +41,6 @@ module Haskoin.Node.Test
     fullNodeServices,
     respondHonestly,
     honestRemote,
-    encodeMessage,
 
     -- * Nodes
     TestNode (..),
@@ -69,7 +68,7 @@ import Data.Default (def)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (elemIndex, sortOn)
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
-import Data.Serialize (decode, encode, runGet, runPut)
+import Data.Serialize (decode, encode, runGet)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -293,9 +292,6 @@ memoryConnection net script f = do
         Nothing `send` from_local
   withAsync (script remote `finally` (Nothing `send` to_local)) $ \_ ->
     f (Conduits src snk) `finally` close_local
-
-encodeMessage :: Network -> Message -> ByteString
-encodeMessage net = runPut . putMessage net
 
 remoteSend :: Remote -> Message -> IO ()
 remoteSend r m = Just (encodeMessage r.net m) `send` r.outbox
