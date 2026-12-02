@@ -266,6 +266,15 @@ network and what it does not.
   each tick (100 ms). The driver now looks both up on every step
   (`Haskoin.Node.Driver`; `lastCommonBlock` of Bitcoin Core too). New
   `DriverSpec`.
+- `nullApplication` says it has every block (`blockStatus` is `HaveData`),
+  as it takes every block: with the genesis block for its tip and nothing
+  stored, the machine of a connection to Bitcoin Cash Node asked at each
+  tick for the block that the peer last announced in a compact block, for
+  as long as the connection lasted (haskoin-store's end-to-end test, whose
+  stores run without an application). The program fetches the blocks it
+  wants, as before the node could serve. New regtest tests: an application
+  without blocks asks for none, and one that fetches its own takes the
+  payments of its peer after each block.
 
 ## [2.8.0] - Unreleased
 
