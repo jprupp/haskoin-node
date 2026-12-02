@@ -7,12 +7,7 @@ nix:
     - pkg-config
 extra-deps:
   - base16-2.0
-  # secp256k1-haskell 3.1.0, with ElligatorSwift for BIP 324, is not on
-  # Hackage yet: this commit of its branch ellswift stands in for it, and
-  # must become the Hackage release, secp256k1-haskell-3.1.0, before
-  # haskoin-node is released.
-  - git: /home/jprupp/Source/secp256k1-haskell
-    commit: 9d34172c3fec1804f295e68609a340853d440099
+  - secp256k1-haskell-3.1.1
   - rocksdb-haskell-jprupp-2.8.0
   - rocksdb-query-0.7.0
   - nqe-0.7.0
@@ -21,4 +16,4 @@ extra-deps:
   # stands in for it, and must become the Hackage release, haskoin-core-4.0.0,
   # before haskoin-node is released.
   - git: /home/jprupp/Source/haskoin-core
-    commit: 728737cabe2f88c9e88513c3ca8354cdb0bfef99
+    commit: eb1431b837b50ca2d655f6bc89e2064e93e0964e

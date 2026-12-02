@@ -12,16 +12,12 @@ packages:
   original:
     hackage: base16-2.0
 - completed:
-    commit: 9d34172c3fec1804f295e68609a340853d440099
-    git: /home/jprupp/Source/secp256k1-haskell
-    name: secp256k1-haskell
+    hackage: secp256k1-haskell-3.1.1@sha256:c2b902d7080331223534c7fbb6b631f161de5b6b648e3f29c05e9d0cc030b181,4331
     pantry-tree:
-      sha256: 100eac1de77169d263124e05e1dfbedb49c7c1409d4a782adf0472beb23317eb
-      size: 2415
-    version: 3.1.0
+      sha256: 5854e488e1cbbde41b11bec40c5485cb5f0b29207c6432b5b0ca12c20e6d7d1b
+      size: 2043
   original:
-    commit: 9d34172c3fec1804f295e68609a340853d440099
-    git: /home/jprupp/Source/secp256k1-haskell
+    hackage: secp256k1-haskell-3.1.1
 - completed:
     hackage: rocksdb-haskell-jprupp-2.8.0@sha256:3b864483e8c3b343e52c379f102d89b1bd99e75c34c689889624d0e10ef6eee2,2475
     pantry-tree:
@@ -51,15 +47,15 @@ packages:
   original:
     hackage: podman-test-0.1.0
 - completed:
-    commit: 728737cabe2f88c9e88513c3ca8354cdb0bfef99
+    commit: eb1431b837b50ca2d655f6bc89e2064e93e0964e
     git: /home/jprupp/Source/haskoin-core
     name: haskoin-core
     pantry-tree:
-      sha256: 2532ec9edec87fa2289064fe1af08bbf39120d80e8d2b6a7e246f7cebb30f6d9
-      size: 33005
+      sha256: c7fbe69ebf38717497b65edd5f218e721dcef4c3566706536fe133f5f4049b46
+      size: 34038
     version: 4.0.0
   original:
-    commit: 728737cabe2f88c9e88513c3ca8354cdb0bfef99
+    commit: eb1431b837b50ca2d655f6bc89e2064e93e0964e
     git: /home/jprupp/Source/haskoin-core
 snapshots:
 - completed:
