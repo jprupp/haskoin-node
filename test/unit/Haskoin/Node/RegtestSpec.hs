@@ -302,8 +302,9 @@ selfFetchTests impl = do
   -- The application has no blocks and takes every block that the program
   -- fetches ('noApplication'): its tip stays the genesis block. A block
   -- that the program fetched made the machine of the connection ask node 0
-  -- for compact blocks; it once kept the header of the next one as the
-  -- best block of the peer, and asked for that block at each tick.
+  -- for compact blocks, which it dropped as the tip was old; it kept the
+  -- header of the next one as the best block of the peer, and asked for
+  -- that block at each tick.
   it "asks for no block by itself when its application keeps none" $ withContainer impl $ \c -> do
     _ <- walletNode c
     withRegtestNode c [0] $ \t -> do
@@ -313,6 +314,9 @@ selfFetchTests impl = do
       Just [_] <- getBlocks (implNet impl) 10 p [h]
       forM_ [1 :: Int .. 2] $ \_ -> mine c 0 1 >> waitForTip c 0 t
       quietFor c 3
+      -- nor does it ask node 0 for compact blocks that it cannot use:
+      -- node 0 announces the new blocks with headers
+      logged c 0 "sending cmpctblock" `shouldReturn` False
   where
     -- node 0 with a wallet that has coins to spend, and the wallet
     walletNode c = do

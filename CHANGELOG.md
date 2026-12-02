@@ -275,6 +275,12 @@ network and what it does not.
   wants, as before the node could serve. New regtest tests: an application
   without blocks asks for none, and one that fetches its own takes the
   payments of its peer after each block.
+- `nullApplication` takes a block that a peer sends as one that it had
+  (`BlockDuplicate`). As new, it made the machine of the connection ask the
+  peer for high-bandwidth compact blocks, which the application cannot use
+  and which the machine then dropped "while the tip is old" (its tip is the
+  genesis block). The regtest test checks that Bitcoin Cash Node sends the
+  node no compact block.
 
 ## [2.8.0] - Unreleased
 

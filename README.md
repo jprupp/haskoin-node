@@ -733,7 +733,8 @@ main = do
 
 `noApplication` serves nothing, and is the node of earlier releases. It
 says it has every block, so that the machine of a connection fetches none by
-itself: the program asks a peer for the blocks it wants (`getBlocks`).
+itself and asks no peer for compact blocks: the program asks a peer for the
+blocks it wants (`getBlocks`).
 `memoryApplication` keeps blocks and transactions in memory and validates
 nothing: it is for tests. The program tells the node what changed with
 `nodeAddHeaders`, `nodeNewTip` and `nodeTxAccepted`. A block is sent to a peer

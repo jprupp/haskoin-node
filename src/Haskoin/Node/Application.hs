@@ -144,18 +144,23 @@ data Application (n :: P.Node) = Application
 newtype ApplicationFor = ApplicationFor (forall (n :: P.Node). P.Machine n -> Application n)
 
 -- | An application with nothing to serve and nothing to check: its chain is
--- the genesis block, its mempool is empty, it takes every block as good and
--- looks at none, and it says it has every transaction, so that the node
--- asks its peers for none. As it takes every block, it says it has every
--- block ('P.HaveData'), so that the machine of a connection asks its peer
--- for none by itself: a block that a peer announced in a compact block was
--- otherwise asked for again at each tick, as a reference node asks for a
--- block that it took and did not keep. It does not say it is catching up: a node that
--- does tells its peers to announce no transaction, and the program that
--- uses this application wants their announcements, to fetch what it likes.
--- With it the node follows the headers, and fetches blocks and
--- transactions only when the program asks a peer for them
--- ('Haskoin.Node.Peer.getBlocks'), as it did before it could serve.
+-- the genesis block, its mempool is empty, it looks at no block, and it
+-- says it has every transaction, so that the node asks its peers for none.
+-- It says too that it has every block ('P.HaveData'), so that the machine
+-- of a connection asks its peer for none by itself: a block that a peer
+-- announced in a compact block was otherwise asked for again at each tick,
+-- as a reference node asks for a block that it took and did not keep. A
+-- block that a peer sends is therefore one that it had
+-- ('P.BlockDuplicate'): one taken as new makes the machine ask the peer to
+-- announce blocks as compact blocks
+-- (@MaybeSetPeerAsAnnouncingHeaderAndIDs@), which this application cannot
+-- use, and which the machine dropped while the genesis tip looked old.
+-- It does not say it is catching up: a node that does tells its peers to
+-- announce no transaction, and the program that uses this application
+-- wants their announcements, to fetch what it likes. With it the node
+-- follows the headers, and fetches blocks and transactions only when the
+-- program asks a peer for them ('Haskoin.Node.Peer.getBlocks'), as it did
+-- before it could serve.
 nullApplication :: Network -> Application n
 nullApplication net =
   Application
@@ -164,7 +169,7 @@ nullApplication net =
       initialBlockDownload = return False,
       blockStatus = const (return P.HaveData),
       blockBytes = const (return Nothing),
-      acceptBlock = const (return P.BlockAccepted),
+      acceptBlock = const (return P.BlockDuplicate),
       acceptTx = const (return P.TxAlreadyKnown),
       transaction = const (return Nothing),
       knownTx = const (return True),
