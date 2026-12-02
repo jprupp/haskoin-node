@@ -224,6 +224,11 @@ network and what it does not.
   reference nodes do. At 1000 it was rounded to 959 or 1055 on Bitcoin, and
   up to 1071 one time in three on Bitcoin Cash, and the peers kept the
   transactions that pay the minimum from the node.
+- The downloader missed a block at the tip when it read the peer's headers
+  before the header chain had stored them: the peer was never known to have
+  the block, and nobody was asked for it. The last unknown block that each
+  peer announced is now looked for again when the best header changes
+  (`hashLastUnknownBlock` of Bitcoin Core).
 
 ## [2.8.0] - Unreleased
 
