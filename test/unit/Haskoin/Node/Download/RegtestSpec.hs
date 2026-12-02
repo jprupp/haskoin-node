@@ -198,6 +198,24 @@ downloadTests impl = do
           st <- downloadStats dl
           report impl ("tip mode: " <> show st.rebuilt <> " blocks rebuilt from compact blocks")
           st.rebuilt `shouldSatisfy` (> 0)
+  -- The downloader of a program that starts it once its peers are
+  -- connected and its headers synced: the announcements of the peers are
+  -- gone, and only the list of the peer manager says that they are there.
+  it "downloads from a quiet peer that connected before the downloader started" $
+    withContainer impl $ \c -> do
+      startNode c 0 []
+      void $ mine c 0 50
+      addrs <- mapM (hostAddress c) [0]
+      stored <- newTVarIO (0 :: Int)
+      mem <- newMemory net
+      let keep _ _ = atomically (modifyTVar' stored (+ 1))
+          first t = do
+            _ <- waitForPeer t
+            void $ waitForBest 60 t ((== 50) . (.height))
+      withDownloadNodeAfter first net addrs (memoryApplication mem) keep (params net) Bulk $ \_ dl -> do
+        waitUntil 60 "every block" ((>= 50) <$> readTVarIO stored)
+        st <- downloadStats dl
+        (st.handed, st.dropped) `shouldBe` (50, [])
   it "measures the download with one, two and three peers" $
     withChainOfThree impl $ \c -> do
       addrs <- mapM (hostAddress c) [0, 1, 2]
@@ -328,7 +346,21 @@ withDownloadNode ::
   Mode ->
   (TestNode -> Downloader -> IO a) ->
   IO a
-withDownloadNode net addrs app keep prm mode f =
+withDownloadNode = withDownloadNodeAfter (\_ -> return ())
+
+-- | 'withDownloadNode', with the downloader started only after an action
+-- on the node.
+withDownloadNodeAfter ::
+  (TestNode -> IO ()) ->
+  Network ->
+  [String] ->
+  ApplicationFor ->
+  (BlockHeight -> Block -> IO ()) ->
+  Params ->
+  Mode ->
+  (TestNode -> Downloader -> IO a) ->
+  IO a
+withDownloadNodeAfter firstly net addrs app keep prm mode f =
   withPublisher $ \pub ->
     withSubscription pub $ \sub ->
       withTestNode net addrs withConnection (\cfg -> (setTimeout 600 cfg) {NC.pub = pub, NC.application = app}) $
@@ -346,4 +378,5 @@ withDownloadNode net addrs app keep prm mode f =
                   startMode = mode,
                   logger = Logger {level = LevelError, source = "", push = \_ -> return ()}
                 }
+        firstly t
         withDownloader cfg (f t)

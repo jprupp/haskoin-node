@@ -234,6 +234,10 @@ network and what it does not.
   announced it already, which a connection run by a protocol machine can
   do ahead of the router: headers that the peer sent before its `verack`
   then reached the chain. Only the `verack` starts the holding now.
+- A downloader started after its peers had connected never asked them for
+  a block: it learned of peers only from announcements made after it
+  started. It now takes the peers online when it starts from the peer
+  manager (`getPeers`).
 
 ## [2.8.0] - Unreleased
 

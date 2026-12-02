@@ -45,7 +45,8 @@
 --
 -- = Which peers
 --
--- The connections that the node opened. While the downloader runs, their
+-- The connections that the node opened: those online when it starts, from
+-- the peer manager, and those announced after. While the downloader runs, their
 -- blocks, compact blocks and @notfound@ come here and not to the protocol
 -- machine that runs them ('Haskoin.Node.PeerMgr.peerMgrSetFetching',
 -- 'Haskoin.Node.Driver.forMachine'), as their headers go to the header
@@ -99,7 +100,7 @@ import Control.Concurrent (getNumCapabilities)
 import Control.Concurrent.Async (link, mapConcurrently_, withAsync)
 import Control.Exception (bracket_)
 import Control.Concurrent.STM
-import Control.Monad (forM, forM_, forever, when)
+import Control.Monad (foldM, forM, forM_, forever, when)
 import Data.ByteString qualified as B
 import Data.Int (Int64)
 import Data.List (find)
@@ -119,7 +120,14 @@ import Haskoin.Node.Chain
 import Haskoin.Node.Download.Machine
 import Haskoin.Node.Logger
 import Haskoin.Node.Peer
-import Haskoin.Node.PeerMgr (OnlinePeer (..), getOnlinePeer, myVersion, peerMgrEvents, peerMgrSetFetching)
+import Haskoin.Node.PeerMgr
+  ( OnlinePeer (..),
+    getOnlinePeer,
+    getPeers,
+    myVersion,
+    peerMgrEvents,
+    peerMgrSetFetching,
+  )
 import NQE (Publisher, receiveSTM, withSubscription)
 
 -- | What the downloader needs.
@@ -349,8 +357,13 @@ runLoop cfg app cmds stats storeQ validateQ parked = start
           <> show (length have)
           <> " blocks already stored"
       let loop0 = Loop d1 [] 0 Map.empty Map.empty best Map.empty Map.empty 0
+      -- the peers that connected before the downloader subscribed to their
+      -- events: their announcement is gone, and they would never be asked
+      -- for a block
+      online <- getPeers cfg.node.peerMgr
+      loop1 <- foldM (flip connected) loop0 [o.mailbox | o <- online, o.mailbox.chained]
       tick <- registerDelay 100000 >>= newTVarIO
-      go tick loop0
+      go tick loop1
     go tick st = do
       ev <- atomically $
         (Just <$> readTQueue cmds)
@@ -459,6 +472,9 @@ runLoop cfg app cmds stats storeQ validateQ parked = start
       mo <- getOnlinePeer cfg.node.peerMgr p
       case mo >>= \o -> (o,) <$> o.version of
         Nothing -> return st0
+        -- a peer that connected while the downloader started is both
+        -- online when it starts and announced after
+        Just _ | Just _ <- lookup p st0.peerIds -> return st0
         Just (o, v) -> do
           let i = st0.nextId
               inf = PeerInfo {services = v.services, outbound = not o.inbound, compact = False}
