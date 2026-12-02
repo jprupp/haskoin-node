@@ -115,6 +115,7 @@ test-suite spec
       Haskoin.Node.Download.MachineSpec
       Haskoin.Node.Download.RegtestSpec
       Haskoin.Node.DownloadSpec
+      Haskoin.Node.DriverSpec
       Haskoin.Node.EvictionSpec
       Haskoin.Node.FramingSpec
       Haskoin.Node.InvariantSpec

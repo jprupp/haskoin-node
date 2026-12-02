@@ -258,6 +258,14 @@ network and what it does not.
   a block: it learned of peers only from announcements made after it
   started. It now takes the peers online when it starts from the peer
   manager (`getPeers`).
+- On Bitcoin Cash, the machine of a connection kept the best block of its
+  peer and the last block in common as it had first seen them, where
+  Bitcoin Cash Node points at the index of the block, whose status changes:
+  a block that a peer announced in a compact block while the application's
+  tip was old, and that the application took since, was asked for again at
+  each tick (100 ms). The driver now looks both up on every step
+  (`Haskoin.Node.Driver`; `lastCommonBlock` of Bitcoin Core too). New
+  `DriverSpec`.
 
 ## [2.8.0] - Unreleased
 
