@@ -372,7 +372,7 @@ runLoop cfg app cmds stats storeQ validateQ parked = start
         Just c -> command c st
         Nothing -> do
           registerDelay 100000 >>= atomically . writeTVar tick
-          feed Tick st >>= sweepParked
+          feed Tick st >>= sweepParked >>= unknownAgain
       go tick st'
     feed i st0 = do
       now <- clock
@@ -547,6 +547,13 @@ runLoop cfg app cmds stats storeQ validateQ parked = start
             feed
               (Availability i avail)
               st0 {peerBest = Map.insert i bn st0.peerBest, lastUnknown = Map.delete i st0.lastUnknown}
+    -- at each tick, the blocks that peers announced before the chain had
+    -- them, as Bitcoin Core looks for them before each choice of blocks
+    -- (@ProcessBlockAvailability@ in @FindNextBlocksToDownload@): a header
+    -- that the chain stores without making it the best, such as that of a
+    -- branch with less work, changes no best header that 'knownNow' would
+    -- wait for
+    unknownAgain st0 = foldM (\s (i, h) -> announced i h s) st0 (Map.toList st0.lastUnknown)
     -- @ProcessBlockAvailability@: the blocks that peers announced before
     -- the chain had them, now that it may
     knownNow st0 = do

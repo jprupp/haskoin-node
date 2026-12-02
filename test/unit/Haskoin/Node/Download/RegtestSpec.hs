@@ -216,6 +216,22 @@ downloadTests impl = do
         waitUntil 60 "every block" ((>= 50) <$> readTVarIO stored)
         st <- downloadStats dl
         (st.handed, st.dropped) `shouldBe` (50, [])
+  -- One peer that announces nothing after its first answer: the downloader
+  -- starts with the node, while the headers sync, and learns how far the
+  -- peer's chain goes from answers that may come before the chain stored
+  -- their headers (more than one message of headers here).
+  it "downloads from a quiet peer that it started with, while the headers sync" $
+    withContainer impl $ \c -> do
+      startNode c 0 []
+      void $ mine c 0 2100
+      addrs <- mapM (hostAddress c) [0]
+      stored <- newTVarIO (0 :: Int)
+      mem <- newMemory net
+      let keep _ _ = atomically (modifyTVar' stored (+ 1))
+      withDownloadNode net addrs (memoryApplication mem) keep (params net) Bulk $ \_ dl -> do
+        waitUntil 120 "every block" ((>= 2100) <$> readTVarIO stored)
+        st <- downloadStats dl
+        (st.handed, st.dropped) `shouldBe` (2100, [])
   it "measures the download with one, two and three peers" $
     withChainOfThree impl $ \c -> do
       addrs <- mapM (hostAddress c) [0, 1, 2]
