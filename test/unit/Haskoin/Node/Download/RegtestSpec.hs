@@ -207,6 +207,40 @@ downloadTests impl = do
           st <- downloadStats dl
           report impl ("tip mode: " <> show st.rebuilt <> " blocks rebuilt from compact blocks")
           st.rebuilt `shouldSatisfy` (> 0)
+  -- The downloader of a program that starts it once its peers are
+  -- connected and its headers synced: the announcements of the peers are
+  -- gone, and only the list of the peer manager says that they are there.
+  it "downloads from a quiet peer that connected before the downloader started" $
+    withContainer impl $ \c -> do
+      startNode c 0 []
+      void $ mine c 0 50
+      addrs <- mapM (hostAddress c) [0]
+      stored <- newTVarIO (0 :: Int)
+      mem <- newMemory net
+      let keep _ _ _ = atomically (modifyTVar' stored (+ 1))
+          -- the headers synced: the peer is online (the events of the
+          -- node go to the downloader's publisher, not to the test's)
+          first t = void $ waitForBest 60 t ((== 50) . (.height))
+      withDownloadNodeAfter first net addrs (memoryApplication mem) keep (params net) Bulk $ \_ dl -> do
+        waitUntil 60 "every block" ((>= 50) <$> readTVarIO stored)
+        st <- downloadStats dl
+        (st.handed, st.dropped) `shouldBe` (50, [])
+  -- One peer that announces nothing after its first answer: the downloader
+  -- starts with the node, while the headers sync, and learns how far the
+  -- peer's chain goes from answers that may come before the chain stored
+  -- their headers (more than one message of headers here).
+  it "downloads from a quiet peer that it started with, while the headers sync" $
+    withContainer impl $ \c -> do
+      startNode c 0 []
+      void $ mine c 0 2100
+      addrs <- mapM (hostAddress c) [0]
+      stored <- newTVarIO (0 :: Int)
+      mem <- newMemory net
+      let keep _ _ _ = atomically (modifyTVar' stored (+ 1))
+      withDownloadNode net addrs (memoryApplication mem) keep (params net) Bulk $ \_ dl -> do
+        waitUntil 120 "every block" ((>= 2100) <$> readTVarIO stored)
+        st <- downloadStats dl
+        (st.handed, st.dropped) `shouldBe` (2100, [])
 
 -- | The whole node against a real one of each network: it syncs a chain
 -- from node 0 through the header sync of the reference node and the block

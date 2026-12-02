@@ -223,13 +223,12 @@ network and what it does not.
   `ChainInvalidated` and `ChainReconsidered`.
 
 ### Fixed
-- The block download found while measuring it: it ignored the peers that were
-  online before it started, and asked nobody for anything; it took a peer's
-  headers before the chain had stored them, so that with a chain of more
-  than 2000 headers it never learned where the peer's chain ended (headers
-  and inventory now come from the node's events, after the chain); and a
-  block that came twice could be stored never, the second copy deleting the
-  first while it waited for a worker. A property of `DownloadSpec` checks
+- The block download found while measuring it: it took a peer's headers
+  before the chain had stored them, so that with a chain of more than 2000
+  headers it never learned where the peer's chain ended (headers and
+  inventory now come from the node's events, after the chain); and a block
+  that came twice could be stored never, the second copy deleting the first
+  while it waited for a worker. A property of `DownloadSpec` checks
   that every block is handed over once from peers that send blocks twice and
   unasked.
 - On Bitcoin Cash, a peer that announces an unknown block with an inventory
@@ -248,7 +247,17 @@ network and what it does not.
   before the header chain had stored them: the peer was never known to have
   the block, and nobody was asked for it. The last unknown block that each
   peer announced is now looked for again when the best header changes
-  (`hashLastUnknownBlock` of Bitcoin Core).
+  (`hashLastUnknownBlock` of Bitcoin Core), and at each tick, for a header
+  that the chain stores without making it the best.
+- The router of `Haskoin.Node` began holding a peer's messages for the
+  announcement of the peer at its `version` when the peer manager had
+  announced it already, which a connection run by a protocol machine can
+  do ahead of the router: headers that the peer sent before its `verack`
+  then reached the chain. Only the `verack` starts the holding now.
+- A downloader started after its peers had connected never asked them for
+  a block: it learned of peers only from announcements made after it
+  started. It now takes the peers online when it starts from the peer
+  manager (`getPeers`).
 
 ## [2.8.0] - Unreleased
 
