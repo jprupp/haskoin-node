@@ -337,6 +337,10 @@ directly.
   `-Wunused-packages` warned of.
 
 ### Fixed
+- Haddock: no ambiguous name, no link to a name or page that does not
+  exist, and the example of the module header of `Haskoin.Node` sets every
+  field of `NodeConfig`. The README example of inbound slots imports
+  `connectionLimits`.
 - A new tip of the application on Bitcoin Cash walked down to the genesis
   block when no header was two hours old, with lookups in the header store,
   and did so in the first two hours too, where `FindBlockToFinalize` returns
