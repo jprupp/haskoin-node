@@ -1004,6 +1004,15 @@ reconsider ch h =
 -- header has been known for two hours, never in the first two hours of the
 -- chain, never a marked block, and never one off the chain of the final
 -- block.
+--
+-- The walk down from the candidate stops where @FindBlockToFinalize@ stops:
+-- at the final block, or at the first block whose header is old enough or
+-- has no time; and there is no walk in the first two hours, where the node
+-- returns before it. A walk to the genesis block at each tip, with lookups
+-- in the header store, made the tips of a store that synced 2,500 blocks
+-- after it started take minutes on Bitcoin Cash: every header was new, so
+-- none stopped it, and the announcements of its peers waited behind them in
+-- the mailbox of the chain.
 newTip :: Chain -> BlockHash -> IO ()
 newTip ch h =
   chainGetBlock ch h >>= \case
@@ -1030,10 +1039,15 @@ newTip ch h =
               | otherwise =
                   receivedAt c >>= \case
                     Nothing -> return (reverse ((c, Nothing) : acc))
-                    Just t -> chainGetBlock ch c.header.prev >>= \par -> gather par ((c, Just t) : acc)
+                    Just t
+                      | old t -> return (reverse ((c, Just t) : acc))
+                      | otherwise -> chainGetBlock ch c.header.prev >>= \par -> gather par ((c, Just t) : acc)
+            old t = now >= params.finalizationDelay `addUTCTime` t
+            -- @GetStartupTime() + finalizationdelay@
+            settled = now >= params.finalizationDelay `addUTCTime` st.started
         atomically . modifyTVar ch.state $ \s -> s {arrivals = arrivals}
         start <-
-          if tip.height < params.maxReorgDepth
+          if tip.height < params.maxReorgDepth || not settled
             then return Nothing
             else chainGetAncestor ch (tip.height - params.maxReorgDepth) tip
         candidates <- gather start []

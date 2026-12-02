@@ -250,6 +250,14 @@ network and what it does not.
   `ChainInvalidated` and `ChainReconsidered`.
 
 ### Fixed
+- A new tip of the application on Bitcoin Cash walked down to the genesis
+  block when no header was two hours old, with lookups in the header store,
+  and did so in the first two hours too, where `FindBlockToFinalize` returns
+  at once. A store that synced 2,500 blocks after it started sent a tip for
+  each; the chain took minutes over them, and the block announcements of its
+  peers waited behind them, so the store missed new blocks. The walk now
+  stops where Bitcoin Cash Node's does, and is not made in the first two
+  hours.
 - The test "never asks a peer for headers after it disconnects" failed on
   Bitcoin Cash: it counted the `getheaders` that the chain sends, as Bitcoin
   Cash Node does, in answer to an announcement made before the disconnection.
