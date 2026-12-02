@@ -26,9 +26,9 @@ import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVarIO)
 import NQE (receive)
 import Control.Exception (finally)
-import Control.Monad (forM_, forever, replicateM_, void, when)
+import Control.Monad (forM_, forever, replicateM, replicateM_, void, when)
 import Data.ByteString.Char8 qualified as C8
-import Data.Char (isHexDigit)
+import Data.Char (isDigit, isHexDigit)
 import Data.List (find, intercalate, isInfixOf, isPrefixOf, tails)
 import Data.Maybe (isJust, mapMaybe)
 import Data.Serialize (encode)
@@ -96,6 +96,7 @@ regtests = forM_ [BitcoinCore, BitcoinCashNode] $ \impl -> do
   describe (implName impl <> ", one peer") (peerTests impl)
   describe (implName impl <> ", connecting to this node") (listenTests impl)
   describe (implName impl <> ", header sync") (headerSyncTests impl)
+  describe (implName impl <> ", as an application that fetches its own blocks") (selfFetchTests impl)
   when (impl == BitcoinCore) $
     describe (implName impl <> ", encrypted transport") transportTests
 
@@ -276,6 +277,66 @@ listenTests impl = do
           when (impl == BitcoinCore) $ asked `shouldBe` True
           misbehaviourLogged c 0 `shouldReturn` False
           misbehaviourLogged c 1 `shouldReturn` False
+
+-- | The node as a store runs it: no block download of the node, and an
+-- application that fetches its blocks itself, or none at all, on a
+-- connection that the node opened. Node 0 is whitelisted, as the nodes of
+-- the tests of haskoin-store are: it then announces transactions at once.
+selfFetchTests :: Impl -> Spec
+selfFetchTests impl = do
+  it "takes the payments of the wallet of its peer after each block" $ withContainer impl $ \c -> do
+    wallet <- walletNode c
+    withFullNode c $ \t mem -> do
+      _ <- waitForTip c 0 t
+      eventually 60 "the blocks of node 0 in memory" ((== 101) <$> memoryHeight mem)
+      forM_ [1 :: Int .. 3] $ \n -> do
+        _ <- mine c 0 4
+        eventually 60 "the new blocks in memory" ((== fromIntegral (101 + 4 * n)) <$> memoryHeight mem)
+        txids <- replicateM 2 (fromString . filter isHexDigit <$> wallet ["sendtoaddress", mineAddress, "1"])
+        eventually 60 ("the payments of round " <> show n <> " in memory") $ do
+          pool <- memoryMempool mem
+          return (all (`elem` pool) txids)
+      -- the application has every block: the node asks for none
+      quietFor c 3
+
+  -- The application has no blocks and takes every block that the program
+  -- fetches ('noApplication'): its tip stays the genesis block. A block
+  -- that the program fetched made the machine of the connection ask node 0
+  -- for compact blocks, which it dropped as the tip was old; it kept the
+  -- header of the next one as the best block of the peer, and asked for
+  -- that block at each tick.
+  it "asks for no block by itself when its application keeps none" $ withContainer impl $ \c -> do
+    _ <- walletNode c
+    withRegtestNode c [0] $ \t -> do
+      p <- waitForPeer t
+      _ <- waitForTip c 0 t
+      h <- blockHashAt c 0 101
+      Just [_] <- getBlocks (implNet impl) 10 p [h]
+      forM_ [1 :: Int .. 2] $ \_ -> mine c 0 1 >> waitForTip c 0 t
+      quietFor c 3
+      -- nor does it ask node 0 for compact blocks that it cannot use:
+      -- node 0 announces the new blocks with headers
+      logged c 0 "sending cmpctblock" `shouldReturn` False
+  where
+    -- node 0 with a wallet that has coins to spend, and the wallet
+    walletNode c = do
+      startNode c 0 ["-whitelist=0.0.0.0/0"]
+      let wallet args = cli c 0 ("-rpcwallet=w" : args)
+      void $ cli c 0 ["createwallet", "w"]
+      addr <- wallet ["getnewaddress"]
+      void $ mineTo c 0 101 addr
+      return wallet
+    -- node 0 gets no more than two requests of blocks in so many seconds
+    quietFor c secs = do
+      asked <- blockRequests c
+      threadDelay (secs * 1000000)
+      asked' <- blockRequests c
+      (asked' - asked) `shouldSatisfy` (<= 2)
+    -- the requests of a single block that node 0 got, which it logs with
+    -- @-debug=net@
+    blockRequests c = do
+      out <- shell c "grep -c 'received getdata for: .*block' /data/node0/regtest/debug.log || true"
+      return (read (filter isDigit out) :: Int)
 
 -- | How the node under test follows the chain of the nodes.
 chainTests :: Impl -> Spec

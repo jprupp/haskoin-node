@@ -731,7 +731,10 @@ main = do
 | `transaction`, `knownTx`, `mempool`, `feeRate`, `minFeeRate` | the mempool |
 | `compactBlock`, `reconstruct`, `complete` | compact blocks; `Haskoin.Node.Compact` has the functions |
 
-`noApplication` serves nothing, and is the node of earlier releases.
+`noApplication` serves nothing, and is the node of earlier releases. It
+says it has every block, so that the machine of a connection fetches none by
+itself and asks no peer for compact blocks: the program asks a peer for the
+blocks it wants (`getBlocks`).
 `memoryApplication` keeps blocks and transactions in memory and validates
 nothing: it is for tests. The program tells the node what changed with
 `nodeAddHeaders`, `nodeNewTip` and `nodeTxAccepted`. A block is sent to a peer

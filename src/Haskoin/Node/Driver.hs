@@ -464,6 +464,7 @@ view = \case
               catMaybes
                 [ b.bestKnownBlock,
                   b.lastUnknownBlock,
+                  b.lastCommonBlock,
                   b.bestHeaderSent,
                   b.lowWorkSync,
                   b.chainSync.workHeader,
@@ -494,8 +495,13 @@ view = \case
                   protected = b.chainSync.protect,
                   validated = length (filter (.validatedHeaders) b.inFlight)
                 },
+            -- The best block of the peer and the last block in common are
+            -- kept as they were when the machine last saw them, where
+            -- upstream points at the index of the block, whose status
+            -- changes: they are looked up again on every step, or a block
+            -- that the application took since is asked for at each tick.
             stateBlocks =
-              catMaybes [b.lastUnknown, b.hashContinue]
+              catMaybes [b.lastUnknown, b.hashContinue, (.hash) <$> b.bestKnown, (.hash) <$> b.lastCommon]
                 <> map (.inFlightHash) b.inFlight
                 <> b.toAnnounce
                 <> b.blockInvs

@@ -261,6 +261,29 @@ network and what it does not.
   a block: it learned of peers only from announcements made after it
   started. It now takes the peers online when it starts from the peer
   manager (`getPeers`).
+- On Bitcoin Cash, the machine of a connection kept the best block of its
+  peer and the last block in common as it had first seen them, where
+  Bitcoin Cash Node points at the index of the block, whose status changes:
+  a block that a peer announced in a compact block while the application's
+  tip was old, and that the application took since, was asked for again at
+  each tick (100 ms). The driver now looks both up on every step
+  (`Haskoin.Node.Driver`; `lastCommonBlock` of Bitcoin Core too). New
+  `DriverSpec`.
+- `nullApplication` says it has every block (`blockStatus` is `HaveData`),
+  as it takes every block: with the genesis block for its tip and nothing
+  stored, the machine of a connection to Bitcoin Cash Node asked at each
+  tick for the block that the peer last announced in a compact block, for
+  as long as the connection lasted (haskoin-store's end-to-end test, whose
+  stores run without an application). The program fetches the blocks it
+  wants, as before the node could serve. New regtest tests: an application
+  without blocks asks for none, and one that fetches its own takes the
+  payments of its peer after each block.
+- `nullApplication` takes a block that a peer sends as one that it had
+  (`BlockDuplicate`). As new, it made the machine of the connection ask the
+  peer for high-bandwidth compact blocks, which the application cannot use
+  and which the machine then dropped "while the tip is old" (its tip is the
+  genesis block). The regtest test checks that Bitcoin Cash Node sends the
+  node no compact block.
 
 ## [2.8.0] - Unreleased
 
