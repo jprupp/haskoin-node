@@ -143,6 +143,10 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **Dependencies:** haskoin-core at commit eb1431b8 of 4.0.0 (still a git
+  pin until its release) and secp256k1-haskell 3.1.1 from Hackage, which
+  needs libsecp256k1 0.4.0 or later with its `ellswift` module. Messages are
+  framed with `encodeMessage` of haskoin-core.
 - **Header sync allocates a fifth of what it did** (`Haskoin.Node.Chain.Database`):
   nodes are read with `R.get` and cereal's decoder rather than through
   `retrieveCommon`, keys are written by hand, and the nodes that a run of
@@ -159,7 +163,10 @@ network and what it does not.
   - the Merkle root of `blockMutation` is a port of `ComputeMerkleRoot`
     (`computeMerkleRoot`, exported), not `buildMerkleRoot` of haskoin-core,
     whose pairing of hashes allocated 15 kB a pair: 43 to 19 bytes
-    allocated for each byte of block, 231/405/472 to 322/715/900;
+    allocated for each byte of block, 231/405/472 to 322/715/900. It pairs
+    with `doubleSHA256Pair` now; it stays in the node because
+    `buildMerkleRoot` refuses a mutated tree without its root, which
+    `blockMutation` compares first, as `CheckBlock` does;
   - a socket is read into a buffer of 64 kB, each read given on as a slice
     of it (`socketConduits`), where `recv` took 32 kB and a copy for every
     read; the framing copies a payload of one small piece out of the

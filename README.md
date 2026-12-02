@@ -136,8 +136,8 @@ a full node.
 ### System libraries
 
 Haskoin Node needs [RocksDB](https://rocksdb.org) and
-[libsecp256k1](https://github.com/bitcoin-core/secp256k1) 0.2.0 or later, with
-`pkg-config` to find them.
+[libsecp256k1](https://github.com/bitcoin-core/secp256k1) 0.4.0 or later, with
+its `ellswift` module (for BIP 324), and `pkg-config` to find them.
 
 ```sh
 # Debian and Ubuntu
@@ -153,14 +153,15 @@ brew install rocksdb secp256k1 pkg-config
 nix-shell -p rocksdb secp256k1 pkg-config
 ```
 
-Some older distributions ship a libsecp256k1 below 0.2.0. See the
+Some distributions ship a libsecp256k1 below 0.4.0, such as Ubuntu 24.04
+with 0.2.0. See the
 [haskoin-core installation notes](https://github.com/jprupp/haskoin-core#system-library)
 for how to build it.
 
 ### Check the libraries are found
 
 ```sh
-pkg-config --modversion libsecp256k1   # 0.2.0 or later
+pkg-config --modversion libsecp256k1   # 0.4.0 or later
 ls /usr/include/rocksdb/c.h            # or $(brew --prefix)/include/rocksdb/c.h
 ```
 
@@ -193,7 +194,7 @@ add it and its dependencies to `stack.yaml`:
 extra-deps:
   - haskoin-node-2.9.0
   - haskoin-core-4.0.0
-  - secp256k1-haskell-3.0.0
+  - secp256k1-haskell-3.1.1
   - base16-2.0
   - rocksdb-haskell-jprupp-2.8.0
   - rocksdb-query-0.7.0

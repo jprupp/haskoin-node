@@ -57,7 +57,6 @@ where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
-import Data.ByteString.Short qualified as Short
 import Control.Monad (guard)
 import Data.Serialize (encode, get, isEmpty, runGet)
 import Haskoin
@@ -208,12 +207,14 @@ witnessCommitment tx =
 -- together, the last node of an odd level paired with itself, which does
 -- not count as a mutation. 'Nothing' for no leaves, where Core gives zero.
 --
--- It is here, and not 'buildMerkleRoot' of haskoin-core, for its cost: the
--- node runs it on every block it receives, and the pairing of haskoin-core
--- serializes each hash through a builder of cereal, which allocated 15 kB
--- for each pair, 25 bytes for each byte of a block of small transactions,
--- more than everything else that the node does with a block. Here a pair
--- costs its 64 bytes and the hash.
+-- It is here, and not 'buildMerkleRoot' of haskoin-core, because
+-- 'buildMerkleRoot' refuses a mutated tree without giving its root, and
+-- @CheckBlock@ in Core compares the root first (@bad-txnmrklroot@) and only
+-- then looks at the flag (@bad-txns-duplicate@); the witness root of
+-- 'witnessMutation' ignores the flag, as @BlockWitnessMerkleRoot@ does. The
+-- port of @ComputeMerkleRoot@ that haskoin-core 4.0.0 holds, which gives
+-- both, is not exported. A pair costs its hash and nothing else, through
+-- 'doubleSHA256Pair'.
 computeMerkleRoot :: [Hash256] -> (Maybe Hash256, Bool)
 computeMerkleRoot = go False
   where
@@ -228,7 +229,7 @@ computeMerkleRoot = go False
          in level (m || a == b) (h : acc) rest
       [a] -> let !h = pair a a in (reverse (h : acc), m)
       [] -> (reverse acc, m)
-    pair a b = doubleSHA256 (Short.fromShort a.get <> Short.fromShort b.get)
+    pair = doubleSHA256Pair
 
 -- | Whether a transaction is a coinbase, as @IsCoinBase@ in Bitcoin Core
 -- tells: it has one input, and that input spends the null outpoint.
