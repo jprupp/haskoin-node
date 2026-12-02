@@ -204,7 +204,7 @@ witnessCommitment tx =
 -- | The root of the Merkle tree over the given leaves, whether or not the
 -- tree is mutated, and whether it is: whether two equal nodes were paired
 -- at some level. A port of @ComputeMerkleRoot@ in Bitcoin Core 32.1
--- (@src/consensus/merkle.cpp@): level by level, each pair of nodes hashed
+-- (@src\/consensus\/merkle.cpp@): level by level, each pair of nodes hashed
 -- together, the last node of an odd level paired with itself, which does
 -- not count as a mutation. 'Nothing' for no leaves, where Core gives zero.
 --

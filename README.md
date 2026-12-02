@@ -790,6 +790,12 @@ up where the last run stopped. [docs/block-download.md](docs/block-download.md)
 says what the reference nodes do, what bulk mode does differently, why that
 is safe and polite, and the limits of each mode.
 
+A program that downloads should be built with `-threaded`; the default
+settings of the runtime are fine for it. The section "Measured" of that
+document gives the blocks a second from one to six peers, and the option
+that gives back most of the CPU time of the collector (`+RTS -A16m -qn4`,
+an allocation area of 16 MB for each capability).
+
 ## Configuration
 
 | Field         | Meaning                                                                   |

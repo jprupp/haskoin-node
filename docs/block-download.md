@@ -240,36 +240,58 @@ container). Run it on the release build: `haskell-dev` builds without
 optimisation. It measures the machinery, not a network: the nodes answer
 at once from their files and share the CPU with the program.
 
+With `+RTS -T` it also prints the bytes that the program allocated for each
+byte of block downloaded, and the share of its CPU time that the collector
+took.
+
 Bitcoin Core, 1,800 blocks of about 200 kB (373 MB), a machine of 24 cores
-otherwise idle, blocks a second and MB a second:
+lightly loaded, default RTS, blocks a second and MB a second:
 
-| Peers | Before, default RTS | Now, default RTS | Now, `+RTS -A16m -qn4` |
-| --- | --- | --- | --- |
-| 1 | 170 (33.3) | 183 (36.0) | 263 (51.7) |
-| 2 | 263 (51.7) | 276 (54.2) | 397 (77.9) |
-| 3 | 328 (64.4) | 339 (66.5) | 466 (91.4) |
-| 4 | | | 498 (97.8) |
-| 6 | | | 509 (99.9) |
+| Peers | Router of 2.9.0 | Now |
+| --- | --- | --- |
+| 1 | 231 (45.3) | 326 (64.0) |
+| 2 | 334 (65.5) | 542 (106.4) |
+| 3 | 405 (79.6) | 766 (150.4) |
+| 4 | 436 (85.7) | 830 (163.0) |
+| 5 | 446 (87.5) | 922 (181.1) |
+| 6 | 472 (92.5) | 1028 (201.8) |
 
-"Before" is the downloader that took blocks from the publisher of the
-peers through receivers that encoded each block again to size it. The
-router was never the limit: it spent 1.3 s over three whole downloads. What
-the eventlog shows now, with six peers: each reader is busy 22 to 31% of
-the time, the thread of the machine 11%, the store workers 2% each, the
-router and the chain nothing. No thread of the node is saturated.
+"Router of 2.9.0" is the downloader whose blocks bypass the router (the
+sink of each connection), before the work on allocation. It allocated 43
+bytes for each byte of block, and the collector of GHC, which stops every
+thread, took half of the CPU time. Two causes made most of it:
 
-**The next limit is allocation and the collector.** The program allocates
-about 48 bytes for each byte of block it receives, and the collector of
-GHC stops every thread to collect: with the default settings it took half
-of the time of a download from three peers, and with six peers its CPU
-time equals that of all the other threads. A program that downloads should
-run with a larger allocation area and fewer collector threads than
-capabilities (`+RTS -A16m -qn4`), which gave 40% more blocks a second;
-allocating less for each block is the work that would lift the limit.
+- **The Merkle root.** `buildMerkleRoot` of haskoin-core pairs two hashes
+  by serializing each through a builder of cereal: 15 kB a pair, 25 bytes
+  for each byte of a block of transactions of 400 bytes. The check of the
+  block ("Haskoin.Node.Block") now ports `ComputeMerkleRoot` of Bitcoin
+  Core, which costs a pair its 64 bytes and the hash: 43 to 19 bytes a
+  byte.
+- **The socket.** `recv` of the network package takes a buffer of the size
+  asked (32 kB) for each read and copies what came into one of the right
+  size, and a reader that keeps up with its peer reads a few kB at a time.
+  The reader now reads into the free end of a buffer of 64 kB and gives
+  slices of it (`socketConduits`): 19 to 15 bytes a byte.
 
-**With small blocks, the thread of the machine is next.** For blocks of
-5 kB the download reaches 4,000 to 7,700 blocks a second, with the thread
-of the machine 50 to 60% busy. Its cost for a block grows with the peers
-(27, 74 and 162 µs a block with one, three and six peers that answer at
-once): it walks the window from the last block in common for each request
-and goes through the flights of each peer.
+What is left is mostly in haskoin-core: reading the block into its types
+(7.4 bytes a byte, measured apart), encoding each transaction again for
+its id (2.6), and the rest of the Merkle tree and the framing (about 3).
+The collector now takes 6 to 13% of the CPU time with the default
+settings. A larger allocation area takes it down to 1 to 3%
+(`+RTS -A16m -qn4`, or `-A64m -qn2`), but on this machine that did not
+change the blocks a second beyond the noise of the other work on it (up to
+10% either way). The default RTS is the advice: a program that wants the
+CPU time of the collector back can give `-A16m -qn4`, at the cost of an
+allocation area of 16 MB for each capability.
+
+**Small blocks.** 10,000 blocks of 5 kB (51 MB), blocks a second with 1, 3
+and 6 peers: 9,248, 6,002 and 4,530 before, 9,982, 19,085 and 15,837 now.
+The thread of the machine was the limit: for each request it walked the
+window from the last block in common, over every block in flight of every
+peer, and its cost for a block grew with the peers (24, 66 and 149 µs a
+block with one, three and six peers that answer at once). Bulk mode now
+keeps the lowest height above the prefix that is neither had nor in flight
+(`freeHeight`), and the walk starts there: 7 to 8 µs a block whatever the
+peers. With small blocks the program allocates 30 bytes for each byte, most
+of it the same work of haskoin-core for each transaction and each block,
+which a small block does not spread over as many bytes.
