@@ -154,6 +154,12 @@ network and what it does not.
     of it (`socketConduits`), where `recv` took 32 kB and a copy for every
     read; the framing copies a payload of one small piece out of the
     buffer: 19 to 15 bytes a byte, 322/715/900 to 326/766/1028.
+- **The download machine no longer walks every block in flight for each
+  block.** Bulk mode keeps the lowest height above the prefix that is
+  neither had nor in flight (`freeHeight`; `untakenBelowFree` for tests),
+  and the choice of blocks starts there: 24/43/66/149 µs of the machine a
+  block with 1/2/3/6 peers that answer at once, now 7 to 8 whatever the
+  peers.
 - **Blocks of the download bypass the router.** While `Haskoin.Node.Download`
   runs, each connection that the node opened hands its blocks, compact
   blocks and `blocktxn` to the sink of the downloader (`BlockSink`,

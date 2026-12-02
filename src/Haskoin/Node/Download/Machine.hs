@@ -117,6 +117,8 @@ module Haskoin.Node.Download.Machine
     duplicateFlights,
     describePeer,
     holds,
+    freeHeight,
+    untakenBelowFree,
   )
 where
 
@@ -451,6 +453,13 @@ data Download p b = Download
     have :: !IntSet,
     -- | every height up to this one is had (at least @base - 1@)
     prefix :: !Int,
+    -- | bulk mode: every height above 'prefix' and below this one is
+    -- taken, had or in flight ('untakenBelowFree'), so that the choice of
+    -- the next blocks starts here and does not walk the blocks in flight
+    -- of every peer again for each block ('findNext'). It moves up as it
+    -- is checked ('advanceFree') and goes back to the prefix whenever a
+    -- height may have become free: a request removed, a new chain.
+    free :: !Int,
     -- | the application's tip and whether it is in initial block download
     tip :: !Int,
     ibd :: !Bool,
@@ -493,6 +502,7 @@ newDownload prm genesis =
       base = 0,
       have = IntSet.singleton 0,
       prefix = 0,
+      free = 1,
       tip = 0,
       ibd = True,
       peers = Map.empty,
@@ -651,6 +661,7 @@ newChain fork hs d
             { chain = kept <> Seq.fromList hs,
               have = above,
               prefix = min d.prefix fork,
+              free = min d.prefix fork + 1,
               waiting = fst (IntMap.split (fork + 1) d.waiting),
               peers = Map.map (\ps -> ps {lastCommon = min fork <$> ps.lastCommon}) d.peers
             }
@@ -700,7 +711,39 @@ disconnect p d = case Map.lookup p d.peers of
   Nothing -> d
   Just ps ->
     let d' = foldl' (\acc f -> unflight p f.hash acc) d (toList ps.flights)
-     in d' {peers = Map.delete p d'.peers, announcers = filter (/= p) d'.announcers}
+     in resetFree d' {peers = Map.delete p d'.peers, announcers = filter (/= p) d'.announcers}
+
+-- | A height may have become free: the choice starts again from the
+-- prefix.
+resetFree :: Download p b -> Download p b
+resetFree d = d {free = d.prefix + 1}
+
+-- | Move 'free' up over the heights that are taken. Each height is passed
+-- once between two resets, so this costs nothing for each block on
+-- average.
+advanceFree :: Download p b -> Download p b
+advanceFree d = d {free = go (freeHeight d)}
+  where
+    go ht
+      | taken ht d = go (ht + 1)
+      | otherwise = ht
+
+-- | The height from which the choice of bulk mode looks for blocks to ask
+-- for: above the prefix, and every height between them taken.
+freeHeight :: Download p b -> Int
+freeHeight d = max d.free (d.prefix + 1)
+
+-- | Whether the block at a height of the chain is had or in flight, as
+-- 'findNext' tells them: had first.
+taken :: Int -> Download p b -> Bool
+taken ht d = case hashAt ht d of
+  Nothing -> False
+  Just h -> hasAt ht d || Map.member h d.flying
+
+-- | The heights between the prefix and 'freeHeight' that are not taken:
+-- none, or the choice of bulk mode would skip them. For the tests.
+untakenBelowFree :: Download p b -> [Int]
+untakenBelowFree d = [ht | ht <- [d.prefix + 1 .. freeHeight d - 1], not (taken ht d)]
 
 -- | Remove the request of one peer for a block from the global map.
 unflight :: (Ord p) => p -> BlockHash -> Download p b -> Download p b
@@ -801,7 +844,7 @@ requested p ht h part d = case Map.lookup p d.peers of
 -- | @RemoveBlockRequest@ for one peer: the block leaves its queue, and its
 -- stalling mark goes.
 removeRequest :: (Ord p) => p -> BlockHash -> Download p b -> Download p b
-removeRequest p h d = case Map.lookup p d.peers of
+removeRequest p h d0 = case Map.lookup p d.peers of
   Nothing -> unflight p h d
   Just ps ->
     case Seq.findIndexL ((== h) . (.hash)) ps.flights of
@@ -815,6 +858,8 @@ removeRequest p h d = case Map.lookup p d.peers of
                   stallingSince = Nothing
                 }
          in unflight p h d {peers = Map.insert p ps' d.peers}
+  where
+    d = resetFree d0
 
 -- | Every request for a block, from every peer.
 removeAll :: (Ord p) => BlockHash -> Download p b -> Download p b
@@ -887,7 +932,7 @@ numPreferred :: Download p b -> Int
 numPreferred d = Map.size (Map.filter (preferred . (.info)) d.peers)
 
 chooseFor :: (Ord p) => p -> PeerState -> Download p b -> (Download p b, [Output p b])
-chooseFor p ps d
+chooseFor p ps d0
   | count <= 0 = (d, [])
   | otherwise = case findNext p ps count d of
       Nothing -> (d, [])
@@ -901,6 +946,9 @@ chooseFor p ps d
          in (d3, [Request p (map (Full . snd) chosen) | not (null chosen)])
   where
     count = budgetFor ps d
+    d = case d0.dmode of
+      Bulk -> advanceFree d0
+      Tip -> d0
 
 -- | @m_stalling_since@ is set once.
 markStalling :: (Ord p) => p -> Download p b -> Download p b
@@ -942,8 +990,20 @@ findNext p ps count d = do
       -- in tip mode; bulk mode does, on both networks
       limitedRule = d.dmode == Bulk || d.prm.reference == Core
       -- the blocks chosen are kept in reverse, with their number
+      free = freeHeight d
       go ht lc acc n waiting
         | ht > maxHeight || n >= count = (lc, acc, Nothing)
+        -- bulk mode: the heights from here to 'free' are all taken, so the
+        -- walk would only pass them, noting the first peer that holds one
+        -- in flight; that peer is looked for only if it is needed, for a
+        -- staller. Every one of them is a height of the chain, and the
+        -- witness rule, which only stops a walk, stops none of them.
+        | d.dmode == Bulk,
+          ht > d.prefix,
+          ht < free,
+          free - 1 <= maxHeight,
+          witnessOk ps.info (free - 1) d =
+            go free lc acc n (maybe (firstFlying ht) Just waiting)
         | otherwise = case hashAt ht d of
             Nothing -> (lc, acc, Nothing)
             Just h
@@ -960,6 +1020,11 @@ findNext p ps count d = do
                    in (lc, acc, staller)
               | limitedDepth ht -> go (ht + 1) lc acc n waiting
               | otherwise -> go (ht + 1) lc ((ht, h) : acc) (n + 1) waiting
+      -- the first peer of the first block in flight from a height to 'free'
+      firstFlying ht
+        | ht >= free = Nothing
+        | not (hasAt ht d), Just h <- hashAt ht d, Just (w : _) <- Map.lookup h d.flying = Just w
+        | otherwise = firstFlying (ht + 1)
   if start >= top
     then Just (start, [], Nothing)
     else
@@ -1037,7 +1102,9 @@ received p h mh size b d0 =
           -- @AcceptBlock@: a block that nobody asked for is taken only
           -- when it is not too far above the tip
           | not asked && ht > d.tip + d.prm.keepBlocks -> discard
-          | otherwise -> accept (Just p) ht h size b d
+          -- the requests removed were for this height, which is now had:
+          -- every height that was taken still is
+          | otherwise -> accept (Just p) ht h size b d {free = d0.free}
 
 -- | Take a block of the chain at a height: hand it over at once in bulk
 -- mode, or queue it for its turn in tip mode.

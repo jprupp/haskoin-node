@@ -475,6 +475,8 @@ simulate m sc = loop sim0
               <> ["memory over budget: " <> show (pendingBytes d) | memory]
               <> ["handed twice: " <> show twice | not (null twice)]
               <> ["stalled peer kept: " <> show tooLong | not (null tooLong)]
+              <> ["free heights skipped: " <> show (take 5 skipped) | not (null skipped)]
+          skipped = untakenBelowFree d
        in s {violations = vs <> s.violations, stuck = stuck'}
     -- a peer that stopped answering is dropped within the quiet limit of
     -- bulk mode, or the download timeout of tip mode, and a tick
