@@ -1005,7 +1005,7 @@ reconsider ch h =
 -- chain, never a marked block, and never one off the chain of the final
 -- block.
 --
--- The walk down from the candidate stops where @FindBlockToFinalize@ stops:
+-- The walk ('F.walkToFinalize') stops where @FindBlockToFinalize@ stops:
 -- at the final block, or at the first block whose header is old enough or
 -- has no time; and there is no walk in the first two hours, where the node
 -- returns before it. A walk to the genesis block at each tip, with lookups
@@ -1031,27 +1031,18 @@ newTip ch h =
                     return [t | a == Just c]
                   Nothing -> return []
               return (listToMaybe (concat ts))
-            -- the candidates down to the final block, or to the first one
-            -- without a time, which is old enough
-            gather Nothing acc = return (reverse acc)
-            gather (Just c) acc
-              | Just c == st.finalized = return (reverse ((c, Nothing) : acc))
-              | otherwise =
-                  receivedAt c >>= \case
-                    Nothing -> return (reverse ((c, Nothing) : acc))
-                    Just t
-                      | old t -> return (reverse ((c, Just t) : acc))
-                      | otherwise -> chainGetBlock ch c.header.prev >>= \par -> gather par ((c, Just t) : acc)
-            old t = now >= params.finalizationDelay `addUTCTime` t
-            -- @GetStartupTime() + finalizationdelay@
-            settled = now >= params.finalizationDelay `addUTCTime` st.started
         atomically . modifyTVar ch.state $ \s -> s {arrivals = arrivals}
-        start <-
-          if tip.height < params.maxReorgDepth || not settled
-            then return Nothing
-            else chainGetAncestor ch (tip.height - params.maxReorgDepth) tip
-        candidates <- gather start []
-        forM_ (F.findBlockToFinalize params now st.started st.finalized candidates) $ \c -> do
+        found <-
+          F.walkToFinalize
+            params
+            now
+            st.started
+            st.finalized
+            (chainGetAncestor ch)
+            (\c -> chainGetBlock ch c.header.prev)
+            receivedAt
+            tip
+        forM_ found $ \c -> do
           bad <- markedUnder ch st.marks c
           sameFork <- case st.finalized of
             Nothing -> return True

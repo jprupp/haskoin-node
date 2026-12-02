@@ -264,7 +264,10 @@ network and what it does not.
   each; the chain took minutes over them, and the block announcements of its
   peers waited behind them, so the store missed new blocks. The walk now
   stops where Bitcoin Cash Node's does, and is not made in the first two
-  hours.
+  hours. It is `walkToFinalize` of `Haskoin.Node.Chain.Finalization`, with
+  the lookups passed in, and its tests count them and compare it with the
+  C++ rule; a test of `ChainSpec` bounds the time of 50 tips over 3,000 new
+  headers.
 - The test "never asks a peer for headers after it disconnects" failed on
   Bitcoin Cash: it counted the `getheaders` that the chain sends, as Bitcoin
   Cash Node does, in answer to an announcement made before the disconnection.

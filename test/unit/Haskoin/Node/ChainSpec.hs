@@ -7,6 +7,7 @@ import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, forever, replicateM_, void)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
 import Database.RocksDB (DB)
@@ -17,6 +18,7 @@ import Haskoin.Node.Test
 import NQE
 import Test.HUnit (assertFailure)
 import System.Mem (getAllocationCounter)
+import System.Timeout (timeout)
 import Test.Hspec hiding (pending)
 
 data ChainTest = ChainTest
@@ -207,6 +209,7 @@ spec = do
   chainSpec
   referenceSpec
   costSpec
+  tipCostSpec
 
 chainSpec :: Spec
 chainSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
@@ -755,3 +758,30 @@ costSpec = describe "cost of a header" $
     chunksOf n xs = case splitAt n xs of
       ([], _) -> []
       (a, rest) -> a : chunksOf n rest
+
+-- | The cost of a new tip of the application on Bitcoin Cash, where it may
+-- finalize a block. Bitcoin Cash Node's @FindBlockToFinalize@ returns before
+-- it walks in the first two hours after the start, and its walk stops at
+-- the first header received two hours ago; the chain of 2.x walked from ten
+-- below the tip down to the genesis block at each tip, with lookups in the
+-- store, as long as every header was new. Here 3,000 headers come from a
+-- peer, all new, and the chain started a moment ago: 50 tips must not walk.
+-- Built without optimisation, the 50 tips take under a millisecond; with
+-- the walk to genesis (the check of the start removed), 7 seconds. The
+-- limit is one second. The pure count of the lookups is in
+-- "Haskoin.Node.Chain.FinalizationSpec".
+tipCostSpec :: Spec
+tipCostSpec = describe "cost of a new tip" $
+  it "is no walk down 3,000 new headers on Bitcoin Cash in the first two hours" $
+    withChainTest bchRegTest 600 $ \ct -> do
+      t0 <- subtract 6000 <$> nowTimestamp
+      let hs = mkHeaders bchRegTest 0 bchRegTest.genesisHeader t0 3000
+      var <- newTVarIO hs
+      fp <- connectPeer ct "a"
+      withServer ct fp var $ \_ -> void (waitHeight ct 3000)
+      r <- timeout 1000000 $ do
+        forM_ (drop 2950 hs) $ \h -> chainNewTip ct.chain (headerHash h)
+        chainSync ct.chain
+      r `shouldSatisfy` isJust
+      (.height) <$> chainActiveTip ct.chain `shouldReturn` 3000
+      isNothing <$> chainFinalized ct.chain `shouldReturn` True

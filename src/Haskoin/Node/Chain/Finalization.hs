@@ -45,6 +45,7 @@ module Haskoin.Node.Chain.Finalization
     prune,
     runsAt,
     findBlockToFinalize,
+    walkToFinalize,
     Finalizing (..),
     finalizeBlock,
   )
@@ -116,6 +117,60 @@ findBlockToFinalize p now started final candidates
       | Just c == final = Nothing
       | maybe True (\r -> now >= p.finalizationDelay `addUTCTime` r) t = Just c
       | otherwise = go rest
+
+-- | @FindBlockToFinalize@ as Bitcoin Cash Node runs it, with the clock given
+-- and the lookups in the store passed in: the block to finalize, if any,
+-- when the tip of the application is the last argument (@pindexNew@).
+--
+-- Its steps are the node's, in its order: nothing below a tip of height
+-- 'maxReorgDepth' (@GetAncestor@ of a negative height is null); nothing in
+-- the first 'finalizationDelay' after the start; then, from the ancestor
+-- 'maxReorgDepth' below the tip, down the parents, the first block whose
+-- header is old enough ('Nothing' counts as old: a header loaded from disk
+-- has time 0), unless the walk reaches the final block or the genesis block
+-- first. The check of the start comes before any lookup, where the node
+-- computes the candidate first: neither has an effect, and in the first two
+-- hours the walk then costs nothing.
+--
+-- The walk stops at the first old header, and every header of the chain
+-- older than two hours is old, so it is long only when many headers came in
+-- the last two hours on a chain started more than two hours ago; the node
+-- walks them too. 'findBlockToFinalize' is the same rule over a list of
+-- candidates that the caller gathered; this one gathers no more than the
+-- node looks at, which is what "Haskoin.Node.Chain" needs: a walk to the
+-- genesis block at each tip, with lookups in the store, is what it must
+-- avoid. The monad is any: the tests count the lookups in a pure one.
+walkToFinalize ::
+  (Monad m) =>
+  FinalizationParams ->
+  -- | the time now
+  UTCTime ->
+  -- | the time the chain started
+  UTCTime ->
+  -- | the final block
+  Maybe BlockNode ->
+  -- | the ancestor of a node at a height
+  (BlockHeight -> BlockNode -> m (Maybe BlockNode)) ->
+  -- | the parent of a node
+  (BlockNode -> m (Maybe BlockNode)) ->
+  -- | when the header of a node was received, if in the last two hours
+  (BlockNode -> m (Maybe UTCTime)) ->
+  -- | the tip of the application
+  BlockNode ->
+  m (Maybe BlockNode)
+walkToFinalize p now started final ancestor parent receivedAt tip
+  | tip.height < p.maxReorgDepth = return Nothing
+  | now < p.finalizationDelay `addUTCTime` started = return Nothing
+  | otherwise = ancestor (tip.height - p.maxReorgDepth) tip >>= go
+  where
+    go Nothing = return Nothing
+    go (Just c)
+      | Just c == final = return Nothing
+      | otherwise =
+          receivedAt c >>= \t ->
+            if maybe True (\r -> now >= p.finalizationDelay `addUTCTime` r) t
+              then return (Just c)
+              else parent c >>= go
 
 -- | What 'finalizeBlock' decides.
 data Finalizing
