@@ -143,6 +143,13 @@ network and what it does not.
   parent of the best header.
 
 ### Changed
+- **Less allocation for each block received** (bulk download, Bitcoin Core
+  regtest, blocks of 200 kB, default RTS, before and after, blocks a second
+  with 1/3/6 peers):
+  - the Merkle root of `blockMutation` is a port of `ComputeMerkleRoot`
+    (`computeMerkleRoot`, exported), not `buildMerkleRoot` of haskoin-core,
+    whose pairing of hashes allocated 15 kB a pair: 43 to 19 bytes
+    allocated for each byte of block, 231/405/472 to 322/715/900.
 - **Blocks of the download bypass the router.** While `Haskoin.Node.Download`
   runs, each connection that the node opened hands its blocks, compact
   blocks and `blocktxn` to the sink of the downloader (`BlockSink`,

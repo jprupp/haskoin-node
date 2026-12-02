@@ -14,6 +14,7 @@ import Haskoin
 import Haskoin.Node
 import Haskoin.Node.Test (corePreSegWitBlock, coreSegWitBlock)
 import Test.Hspec
+import Test.QuickCheck (choose, forAll, vectorOf, (===))
 
 -- | The same block with the witness of every transaction removed.
 stripWitness :: Block -> Block
@@ -153,6 +154,31 @@ spec = do
       -- 60 + 5 script bytes = 65
       B.length (encode (nonCoinbase 5)) `shouldBe` 65
       blockMutation SegWitActive (blockOf [nonCoinbase 5]) `shouldBe` Nothing
+
+  describe "computeMerkleRoot" $ do
+    let leaf :: Int -> Hash256
+        leaf = sha256 . encode
+    it "gives the root of haskoin-core for leaves that are all different" $
+      forAll (choose (1, 70)) $ \n -> forAll (vectorOf n (choose (0, maxBound))) $ \ks ->
+        let leaves = map leaf (zipWith (+) [0 ..] (map (* 1000) ks))
+         in computeMerkleRoot leaves === (either (const Nothing) Just (buildMerkleRoot (map TxHash leaves)), False)
+
+    it "has no root for no leaves" $
+      computeMerkleRoot [] `shouldBe` (Nothing, False)
+
+    it "does not count the last node of an odd level, paired with itself" $
+      snd (computeMerkleRoot (map leaf [1, 2, 3])) `shouldBe` False
+
+    it "counts two equal leaves paired" $
+      snd (computeMerkleRoot (map leaf [1, 1])) `shouldBe` True
+
+    it "finds the pair of equal nodes above the leaves (CVE-2012-2459)" $ do
+      -- the example of Bitcoin Core's merkle.cpp: [1..6] and [1..6,5,6]
+      -- have the same root; the second pairs two equal nodes one level up
+      let (root, mutated) = computeMerkleRoot (map leaf [1 .. 6])
+          (root', mutated') = computeMerkleRoot (map leaf ([1 .. 6] <> [5, 6]))
+      root' `shouldBe` root
+      (mutated, mutated') `shouldBe` (False, True)
 
   describe "witnessCheck" $ do
     it "applies the witness rule on Bitcoin from block 481824" $ do

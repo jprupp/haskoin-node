@@ -48,6 +48,7 @@ module Haskoin.Node.Block
   ( BlockMutation (..),
     WitnessCheck (..),
     blockMutation,
+    computeMerkleRoot,
     witnessCheck,
     segWitHeight,
     decodeBlock,
@@ -56,6 +57,7 @@ where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
+import Data.ByteString.Short qualified as Short
 import Control.Monad (guard)
 import Data.Serialize (encode, get, isEmpty, runGet)
 import Haskoin
@@ -154,13 +156,7 @@ blockMutation rule b = case b.txs of
           else Nothing
     | otherwise -> witnessMutation rule first rest
   where
-    txids = map txHash b.txs
-    -- haskoin-core gives the root of a tree that is not mutated, and refuses
-    -- to build a mutated one. Only then is the root built a second time, to
-    -- tell a wrong root from a mutated tree, in Bitcoin Core's order.
-    (root, mutated) = case buildMerkleRoot txids of
-      Right r -> (Just r, False)
-      Left _ -> (merkleRoot txids, True)
+    (root, mutated) = computeMerkleRoot (map ((.get) . txHash) b.txs)
 
 -- | The witness part of the check, @CheckWitnessMalleation@ in Bitcoin Core,
 -- given the coinbase and the other transactions of the block.
@@ -187,7 +183,7 @@ witnessMutation rule coinbase rest = case rule of
       [] -> []
     -- The witness id of the coinbase counts as zero.
     zero = "0000000000000000000000000000000000000000000000000000000000000000"
-    witnessRoot = merkleRoot (zero : map txWitnessHash rest)
+    witnessRoot = fst (computeMerkleRoot (map (.get) (zero : map txWitnessHash rest)))
     committed reserved = do
       root <- witnessRoot
       return (encode (doubleSHA256 (encode root <> reserved)))
@@ -206,10 +202,33 @@ witnessCommitment tx =
       B.length s >= 38 && B.take 6 s == B.pack [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]
 
 -- | The root of the Merkle tree over the given leaves, whether or not the
--- tree is mutated, as @ComputeMerkleRoot@ in Bitcoin Core computes it.
--- 'Nothing' for no leaves.
-merkleRoot :: [TxHash] -> Maybe Hash256
-merkleRoot leaves = calcHash (calcTreeHeight (length leaves)) 0 leaves
+-- tree is mutated, and whether it is: whether two equal nodes were paired
+-- at some level. A port of @ComputeMerkleRoot@ in Bitcoin Core 32.1
+-- (@src/consensus/merkle.cpp@): level by level, each pair of nodes hashed
+-- together, the last node of an odd level paired with itself, which does
+-- not count as a mutation. 'Nothing' for no leaves, where Core gives zero.
+--
+-- It is here, and not 'buildMerkleRoot' of haskoin-core, for its cost: the
+-- node runs it on every block it receives, and the pairing of haskoin-core
+-- serializes each hash through a builder of cereal, which allocated 15 kB
+-- for each pair, 25 bytes for each byte of a block of small transactions,
+-- more than everything else that the node does with a block. Here a pair
+-- costs its 64 bytes and the hash.
+computeMerkleRoot :: [Hash256] -> (Maybe Hash256, Bool)
+computeMerkleRoot = go False
+  where
+    go !m = \case
+      [] -> (Nothing, m)
+      [h] -> (Just h, m)
+      hs -> let (up, m') = level m [] hs in go m' up
+    -- one level up, in order; the flag says whether a pair was equal
+    level !m acc = \case
+      a : b : rest ->
+        let !h = pair a b
+         in level (m || a == b) (h : acc) rest
+      [a] -> let !h = pair a a in (reverse (h : acc), m)
+      [] -> (reverse acc, m)
+    pair a b = doubleSHA256 (Short.fromShort a.get <> Short.fromShort b.get)
 
 -- | Whether a transaction is a coinbase, as @IsCoinBase@ in Bitcoin Core
 -- tells: it has one input, and that input spends the null outpoint.

@@ -21,6 +21,7 @@ import Data.Serialize (encode)
 import Data.String (fromString)
 import Data.Text qualified as T
 import Debug.Trace (traceMarkerIO)
+import GHC.Stats (RTSStats (..), getRTSStats, getRTSStatsEnabled)
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Haskoin
 import Haskoin.Node
@@ -364,12 +365,14 @@ measureTests impl = do
             \_ dl -> do
               start <- getCurrentTime
               cpu0 <- getCPUTime
+              rts0 <- rtsNow
               -- the window of the download in the eventlog, with +RTS -l
               traceMarkerIO ("start " <> show k)
               waitUntil 1800 "every block" ((>= height) . (.handed) <$> downloadStats dl)
               traceMarkerIO ("end " <> show k)
               end' <- getCurrentTime
               cpu1 <- getCPUTime
+              rts1 <- rtsNow
               st <- downloadStats dl
               let secs = realToFrac (diffUTCTime end' start) :: Double
                   cpu = fromIntegral (cpu1 - cpu0) / 1e12 :: Double
@@ -388,6 +391,30 @@ measureTests impl = do
                     show secs,
                     "s"
                   ]
+                    <> rtsReport st.bytes rts0 rts1
+
+-- | The bytes allocated, and the CPU time of the collector and of the
+-- rest of the program, in nanoseconds, so far; with @+RTS -T@ only.
+rtsNow :: IO (Maybe (Integer, Integer, Integer))
+rtsNow =
+  getRTSStatsEnabled >>= \case
+    False -> return Nothing
+    True -> do
+      r <- getRTSStats
+      return (Just (fromIntegral r.allocated_bytes, fromIntegral r.gc_cpu_ns, fromIntegral r.mutator_cpu_ns))
+
+-- | What the program allocated for each byte of block downloaded between
+-- two readings of 'rtsNow', and the share of its CPU time spent collecting.
+rtsReport :: Int -> Maybe (Integer, Integer, Integer) -> Maybe (Integer, Integer, Integer) -> String
+rtsReport bytes (Just (a0, g0, m0)) (Just (a1, g1, m1)) =
+  unwords
+    [ ",",
+      showFFloat (Just 1) (fromIntegral (a1 - a0) / fromIntegral (max 1 bytes) :: Double) "",
+      "B allocated/B, GC",
+      show (round (100 * fromIntegral (g1 - g0) / fromIntegral (max 1 (g1 - g0 + m1 - m0)) :: Double) :: Int)
+        <> "% of CPU"
+    ]
+rtsReport _ _ _ = ""
 
 -- | Nodes that have imported a chain from a file, as many as asked, three
 -- to a container; their addresses for the node under test.
