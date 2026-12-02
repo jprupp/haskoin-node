@@ -247,7 +247,7 @@ took.
 Bitcoin Core, 1,800 blocks of about 200 kB (373 MB), a machine of 24 cores
 lightly loaded, default RTS, blocks a second and MB a second:
 
-| Peers | Router of 2.9.0 | Now |
+| Peers | Before | Now |
 | --- | --- | --- |
 | 1 | 231 (45.3) | 326 (64.0) |
 | 2 | 334 (65.5) | 542 (106.4) |
@@ -256,7 +256,7 @@ lightly loaded, default RTS, blocks a second and MB a second:
 | 5 | 446 (87.5) | 922 (181.1) |
 | 6 | 472 (92.5) | 1028 (201.8) |
 
-"Router of 2.9.0" is the downloader whose blocks bypass the router (the
+"Before" is the downloader whose blocks bypass the router (the
 sink of each connection), before the work on allocation. It allocated 43
 bytes for each byte of block, and the collector of GHC, which stops every
 thread, took half of the CPU time. Two causes made most of it:

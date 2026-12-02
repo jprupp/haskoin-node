@@ -192,7 +192,7 @@ add it and its dependencies to `stack.yaml`:
 
 ```yaml
 extra-deps:
-  - haskoin-node-2.9.0
+  - haskoin-node-2.8.0
   - haskoin-core-4.0.0
   - secp256k1-haskell-3.1.1
   - base16-2.0

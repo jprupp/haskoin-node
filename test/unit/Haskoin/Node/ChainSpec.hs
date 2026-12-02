@@ -725,7 +725,7 @@ referenceSpec = describe "headers sync of the reference nodes" $ do
 -- header, at three heights of the chain. A cost that grew with the headers
 -- already stored would make the sync of a chain of a million headers
 -- quadratic: the cost at 100,000 headers must be within half of that at
--- 10,000. The bound on the cost itself fails the store of 2.8.0, which read
+-- 10,000. The bound on the cost itself fails the earlier store, which read
 -- each node through the builder of cereal and read again the nodes that
 -- the same message had just stored: about 780 kB a header on Bitcoin's
 -- regtest and 150 kB on Bitcoin Cash's without optimisation (740 and 140
