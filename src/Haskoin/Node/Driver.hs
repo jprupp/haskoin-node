@@ -38,6 +38,11 @@
 -- 3. __Perform.__ Its effects become bytes for the peer, reports for the
 --    peer manager, and the end of the connection.
 --
+-- Most of what a step reads is the same from one step to the next: the best
+-- header, the tip, the blocks that the state of the connection names. What
+-- of it cannot change is kept in a memo that the connections share
+-- (@Memo@), and so a step that names no new block reads no header.
+--
 -- Listing the questions by hand was chosen over the two ways to avoid it. An
 -- index of every header in memory would answer any question purely, at the
 -- cost of some two hundred megabytes on a main network, in a library whose
@@ -110,7 +115,8 @@ module Haskoin.Node.Driver
     -- * Parts, for tests
     Wanted (..),
     wantedFor,
-    Answers (..),
+    Answers,
+    sameAnswers,
     gather,
     gatherDirect,
   )
@@ -257,7 +263,7 @@ maxNodes, maxLocators :: Int
 maxNodes = 4096
 maxLocators = 64
 
--- | How a step reads the headers: straight from the 'Backend', or through
+-- | How a step reads the headers: straight from the t'Backend', or through
 -- the memo of the connections ('memoised'). The two give the same answers,
 -- which "Haskoin.Node.Driver.ReadsSpec" checks across new best headers
 -- and reorganisations.
@@ -662,7 +668,7 @@ data Wanted = Wanted
     after :: !(Maybe ([BlockHash], Int)),
     -- | blocks whose locator, and that of their parent, may be asked for
     locators :: ![BlockHash],
-    -- | the machine asks for locators ('P.locatorFrom'): those of
+    -- | the machine asks for locators (@locatorFrom@ of its environment): those of
     -- 'locators', of the best header, of the tip and of their parents are
     -- gathered; otherwise none is, and 'locators' are only looked up
     locating :: !Bool,
@@ -783,10 +789,14 @@ data Answers = Answers
     minFee :: !Word64,
     others :: ![Summary]
   }
-  deriving stock (Eq, Show)
+  deriving stock (Eq)
+
+-- | Whether two gathers read the same, whenever they were run.
+sameAnswers :: Answers -> Answers -> Bool
+sameAnswers a b = a {now = 0} == b {now = 0}
 
 -- | Read what a step wants, through the memo of the connections (see
--- t'Memo'). While the tip and the best header stay, a step whose input
+-- @Memo@). While the tip and the best header stay, a step whose input
 -- names no new block reads no header: a tick, a ping, a transaction.
 gather :: Backend -> Application n -> Int -> Wanted -> IO Answers
 gather b = gatherWith (memoised b) b

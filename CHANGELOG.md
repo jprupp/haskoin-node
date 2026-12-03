@@ -341,6 +341,21 @@ directly.
   `discouraged`, `banned`, `v1Only`, `blockSink`); `PeerMgrConfig` has
   `listen`, `maxInbound`, `backend`, `v2Transport`, `bans` and `addrStore`.
 
+- **A quiet network costs no reads of the headers.** Every step of every
+  connection, ten ticks a second for each peer, read the locators of the
+  best header and of its parent and the place of each block of the
+  connection on the chain: about 80 reads of the database for a tick on a
+  chain of 100 headers, some 400 on a public test network, where a store on
+  testnet4 with 8 peers spent half a core on them. The connections now share
+  a memo of what cannot change (the node of a stored header, the locator of
+  a block, whether a block is on the chain of a tip), and `chainGetBest`
+  reads the best header from the memory of the chain process. A tick, a
+  ping, an `inv` or a `tx` reads no header while the tip and the best header
+  stay; a new best header is read once for all the connections. Locators
+  are gathered for the machine of Bitcoin Core only, the one that asks for
+  them, and for every block that it may ask about; a locator that it lacks
+  is an error, and no longer the hash of the block alone.
+
 ### Removed
 - `directory` and `process` from the dependencies of the tests, which used
   neither since the regtest tests moved to podman-test, and which

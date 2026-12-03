@@ -537,6 +537,11 @@ that holds a node from elsewhere, which the database may not have, calls
 runs the header functions of haskoin-core, such as `getAncestor`, against
 the database of the chain.
 
+`chainGetBest` reads memory, not the database: every step of every
+connection asks for it. The chain process keeps the best header there as it
+stores it. A run of `chainRunHeaders` may write a best header, as
+`connectBlocks` does, and so reads it again from the database when it ends.
+
 ### Invalid blocks and the tips of the chain
 
 The node checks headers, not blocks. When the application finds a block

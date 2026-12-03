@@ -263,7 +263,7 @@ data Chain = Chain
     -- a 'ChainBestBlock' ('chainEvent'), right after it stored it; a run of
     -- 'chainRunHeaders' reads it again from the database.
     best :: !(TVar BlockNode),
-    -- | how many times the chain process wrote 'best': a run of
+    -- | how many times the chain process wrote @best@: a run of
     -- 'chainRunHeaders' does not put back a best header that it read before
     -- the chain process stored a newer one
     bestWrites :: !(TVar Word64)

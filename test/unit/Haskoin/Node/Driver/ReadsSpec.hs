@@ -112,7 +112,9 @@ sameAnswersSpec =
                 writeIORef tipRef (headerHash b.header)
                 return True
               Toggle i -> do
-                modifyIORef' statusRef (\st -> let h = pick i in if Set.member h st then Set.delete h st else Set.insert h st)
+                let h = pick i
+                    flipped st = if Set.member h st then Set.delete h st else Set.insert h st
+                modifyIORef' statusRef flipped
                 return True
               Gather g -> do
                 let w =
@@ -131,7 +133,7 @@ sameAnswersSpec =
                   memo <- gather backend app 0 w
                   plain <- gatherDirect backend app 0 w
                   -- small projections only: equal or not
-                  return (memo {now = 0} == plain {now = 0})
+                  return (sameAnswers memo plain)
           return (and results)
   where
     unknown = "00000000000000000000000000000000000000000000000000000000000000ff"
