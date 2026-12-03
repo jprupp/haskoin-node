@@ -353,10 +353,14 @@ directly.
   ping, an `inv` or a `tx` reads no header while the tip and the best header
   stay; a new best header is read once for all the connections. Locators
   are gathered for every block that a machine may ask about; a locator that
-  it lacks is an error, and no longer the hash of the block alone. Known
-  defect: the machine of Bitcoin Cash Node of the pinned haskoin-core builds
-  its own locators from the few blocks of a step, and sends the best header
-  alone; it is to take those of the driver, as that of Bitcoin Core does.
+  it lacks is an error, and no longer the hash of the block alone. Fixed
+  with haskoin-core 9d607aad: a connection to a peer that connected sent the
+  best header alone as the locator of its getheaders on Bitcoin Cash, where
+  it meant the whole locator of the parent, because the machine built it
+  from the few blocks that the step had looked up; and the locator after a
+  full `headers` message stopped where those blocks did, on both networks.
+  The driver now gives the entries of that locator below the message
+  (`locatorBelow`).
 
 ### Removed
 - `directory` and `process` from the dependencies of the tests, which used

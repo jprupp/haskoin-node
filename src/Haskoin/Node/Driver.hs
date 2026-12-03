@@ -131,7 +131,7 @@ import Data.Int (Int64)
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -643,8 +643,7 @@ view = \case
                 <> b.blockInvs
                 <> b.toRequest,
             -- the chain sync of an outbound peer asks from the parent of
-            -- its header (the machine of haskoin-core 65a8944b still builds
-            -- its locators itself: see 'Wanted')
+            -- its header
             stateLocators = maybe [] (\w -> [w.hash]) b.chainSync.workHeader,
             stateAnnounced = b.toAnnounce,
             stateTxs = s.relay.txsToSend,
@@ -673,13 +672,15 @@ data Wanted = Wanted
     -- | the machine asks for locators (@locatorFrom@ of its environment): those of
     -- 'locators', of the best header, of the tip and of their parents are
     -- gathered; otherwise none is, and 'locators' are only looked up. Both
-    -- machines are given them. The machine of Bitcoin Cash Node of
-    -- haskoin-core 65a8944b does not ask yet: it walks the blocks of the
-    -- environment, which holds only those that the step looked up, and so
-    -- sends a locator cut short (often the best header alone, or the hash of
-    -- the block where it meant its parent); it is to ask as that of Bitcoin
-    -- Core does.
+    -- machines ask: neither builds a locator from the blocks of the
+    -- environment, which holds only those that the step looked up.
     locating :: !Bool,
+    -- | the parent of the first header of a full @headers@ message, and the
+    -- height of its last header: after such a message the machine sends a
+    -- @getheaders@ from the last header, which the store has not yet, and
+    -- builds its locator from the headers of the message and the entries
+    -- at or below the parent (@locatorBelow@ of the environment)
+    below :: !(Maybe (BlockHash, Int)),
     -- | blocks whose data may be sent
     bodies :: ![BlockHash],
     -- | blocks that may be sent as compact blocks
@@ -699,6 +700,7 @@ nothingWanted =
       after = Nothing,
       locators = [],
       locating = False,
+      below = Nothing,
       bodies = [],
       compacts = [],
       txids = [],
@@ -758,7 +760,8 @@ wantedFor = \case
            in nothingWanted
                 { lookups = prevs <> map headerHash headers,
                   walks = prevs,
-                  locators = prevs <> lastOne
+                  locators = prevs <> lastOne,
+                  below = if length headers == maxHeaders then (,length headers) <$> listToMaybe prevs else Nothing
                 }
     MBlock b -> nothingWanted {lookups = [headerHash b.header, b.header.prev]}
     MCompactBlock cb ->
@@ -788,6 +791,9 @@ data Answers = Answers
     known :: !(Map BlockHash (BlockNode, P.BlockInfo)),
     active :: !(Map BlockHeight P.BlockInfo),
     located :: !(Map BlockHash [BlockHash]),
+    -- | the entries of a locator at or below a block, by the block and the
+    -- height of the locator ('below' of t'Wanted')
+    locatedBelow :: !(Map (BlockHash, BlockHeight) [BlockHash]),
     blockBodies :: !(Map BlockHash ByteString),
     compactBlocks :: !(Map BlockHash CompactBlock),
     transactions :: !(Map TxHash Tx),
@@ -883,6 +889,19 @@ gatherWith rd b app key w = do
     if w.locating
       then locatorsOf (bestNode : tipNode : [bn | h <- nub w.locators, Just (bn, _) <- [Map.lookup h known]])
       else return Map.empty
+  -- the ancestors of the parent at the heights of the locator of the last
+  -- header that are not above the parent: a walk for each, on a full
+  -- message only
+  locatedBelow <- case w.below of
+    Just (h, n) | w.locating, Just (parent, _) <- Map.lookup h known -> do
+      let top = parent.height + fromIntegral n
+      entries <- forM (filter (<= parent.height) (P.locatorHeights top)) $ \ht ->
+        b.ancestor ht parent >>= \case
+          Just a -> return (headerHash a.header)
+          -- the height is at most that of the parent
+          Nothing -> error ("gather: no ancestor at height " <> show ht <> " of block " <> show h)
+      return (Map.singleton (h, top) entries)
+    _ -> return Map.empty
   bodies <- fetch app.blockBytes (nub w.bodies)
   compacts <- fetch app.compactBlock (nub w.compacts)
   let wantedTxs = nub w.txids
@@ -904,6 +923,7 @@ gatherWith rd b app key w = do
         known,
         active,
         located,
+        locatedBelow,
         blockBodies = bodies,
         compactBlocks = compacts,
         transactions,
@@ -962,6 +982,16 @@ environment b a =
       P.locatorFrom = \h -> case Map.lookup h a.located of
         Just l -> l
         Nothing -> error ("environment: no locator was gathered for block " <> T.unpack (blockHashToHex h)),
+      -- asked for only after a full headers message that connects ('below'
+      -- of t'Wanted')
+      P.locatorBelow = \h n -> case Map.lookup (h, n) a.locatedBelow of
+        Just l -> l
+        Nothing ->
+          error $
+            "environment: no locator entries were gathered below block "
+              <> T.unpack (blockHashToHex h)
+              <> " at height "
+              <> show n,
       P.inFlightElsewhere = \h -> length (filter (elem h . (.flying)) a.others),
       P.otherBlocksInFlight = sum (map (length . (.flying)) a.others),
       P.otherPeersDownloading = length (filter (not . null . (.flying)) a.others),

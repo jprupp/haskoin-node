@@ -4,7 +4,7 @@
 module Haskoin.Node.Driver.ReadsSpec (spec) where
 
 import Control.Exception (throwIO)
-import Control.Monad (foldM, forM, forM_, when)
+import Control.Monad (foldM, forM, forM_)
 import Data.IORef
 import Data.Set qualified as Set
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -70,19 +70,39 @@ spec = describe "Haskoin.Node.Driver reads" $ do
       -- genesis block by a peer that knows none of what is left of it.
       it "sends the whole locator of the parent of the best header in its first getheaders" $
         withCounted net $ \chain _ feed start -> do
-          -- The machine of Bitcoin Cash Node of haskoin-core 65a8944b walks
-          -- the blocks that the step looked up, and sends the best header
-          -- alone, where it meant the parent with 17 more entries down to
-          -- the genesis block. It is to take the locator of its environment,
-          -- which the driver gathers, as the machine of Bitcoin Core does.
-          when (net == bchRegTest) $
-            pendingWith "the machine of Bitcoin Cash Node builds its own locator (haskoin-core 65a8944b)"
+          -- The machine of Bitcoin Cash Node of haskoin-core before
+          -- 9d607aad walked the blocks that the step looked up, and sent the
+          -- best header alone, where it meant the parent with 17 more
+          -- entries down to the genesis block.
           ver <- remoteVersion net (fullNodeServices net) 42
           (_, out) <- feed start [InMessage (MVersion ver), InMessage MVerAck, InTick]
           bestNow <- chainGetBest chain
           parent <- chainGetBlock chain bestNow.header.prev >>= maybe (fail "no parent of the best header") return
           expected <- chainLocator chain parent
           [gh.locator | OutMessage (MGetHeaders gh) <- out] `shouldBe` [expected]
+      -- After a full message of headers the machine asks for more from
+      -- its last header, which the store did not have when the step began:
+      -- the entries above the parent of the first header come from the
+      -- message, and those below it from the driver (@locatorBelow@).
+      it "sends the whole locator of the last header after a full headers message" $
+        withCounted net $ \chain counts feed start -> do
+          s <- handshake net feed start
+          bestNow <- chainGetBest chain
+          t <- nowTimestamp
+          let new = mkHeaders net 4 bestNow.header (t - 900) 2000
+          writeIORef counts mempty
+          (_, out) <- feed s [InMessage (headersMessage new)]
+          c <- readIORef counts
+          lastNode <- case reverse new of
+            h : _ -> chainGetBlock chain (headerHash h) >>= maybe (fail "the headers were not stored") return
+            [] -> fail "no headers"
+          expected <- chainLocator chain lastNode
+          [gh.locator | OutMessage (MGetHeaders gh) <- out] `shouldBe` [expected]
+          -- each header of the message is looked up (2000 reads that find
+          -- nothing), then the twenty blocks before it and their place, and
+          -- the entries below its parent, a walk of the store each: 2119
+          c.nLocator `shouldBe` 0
+          c.nHeader `shouldSatisfy` (< 2200)
   sameAnswersSpec
 
 -- | The memo of the connections against the reads of the backend. A chain
@@ -143,6 +163,7 @@ sameAnswersSpec =
                           after = (\(is, n) -> (map pick is, n)) <$> g.afterAt,
                           locators = map pick g.locatorsAt,
                           locating = g.locate,
+                          below = Nothing,
                           bodies = [],
                           compacts = [],
                           txids = [],
