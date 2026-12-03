@@ -351,7 +351,8 @@ directly.
   a block, whether a block is on the chain of a tip), and `chainGetBest`
   reads the best header from the memory of the chain process. A tick, a
   ping, an `inv` or a `tx` reads no header while the tip and the best header
-  stay; a new best header is read once for all the connections. Locators
+  stay, also from a peer that announced the tip; a new best header is read
+  once for all the connections. Locators
   are gathered for every block that a machine may ask about; a locator that
   it lacks is an error, and no longer the hash of the block alone. Fixed
   with haskoin-core 9d607aad: a connection to a peer that connected sent the
@@ -374,6 +375,26 @@ directly.
   `-Wunused-packages` warned of.
 
 ### Fixed
+- **The block download of a connection that a peer opened fetched nothing
+  on Bitcoin, and one block on Bitcoin Cash.** The protocol machine of such
+  a connection takes the blocks of its peer, and walked the ancestors of
+  the best block of the peer through the blocks that the step had looked
+  up, the twenty before the parent of a `headers` message at most: the walk
+  stopped where they did. With haskoin-core 2da7e4e8 the machines ask the
+  ancestor of a block at any height (`ancestorOf`), and the driver gathers
+  every one that a step can ask, from the state of the connection, as the
+  machines do: for the announcements, the bisection that finds the fork with
+  the tip, the window of the download, the direct fetch after new headers
+  and the fork of a locator. The ancestors are kept in the memo of the
+  connections by block and height: the window of a peer that is ahead costs
+  some 34 reads of the store once, and a tick, a ping, an `inv` or a `tx`
+  still read none. An ancestor that a machine asks and the driver did not
+  gather is an error. The model of the peer (`Haskoin.Node.Peer.Remote`)
+  answers the ancestors that the block download of the node at the other
+  end asks after a `getdata` of several blocks, which raised an error on
+  Bitcoin Cash always and on Bitcoin when the block last announced was not
+  the best header: it takes every block to be on the chain of the best
+  header of this node.
 - Haddock: no ambiguous name, no link to a name or page that does not
   exist, and the example of the module header of `Haskoin.Node` sets every
   field of `NodeConfig`. The README example of inbound slots imports

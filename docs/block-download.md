@@ -200,7 +200,8 @@ half an interval per other peer, 288, and 3 compact blocks per block.
   downloader runs, their blocks go to its sink and not to their protocol
   machines (`peerMgrSetBlockSink`). A connection that a peer opened is run whole by
   the protocol machine of the reference node, which takes the blocks of
-  that peer itself.
+  that peer itself, and asks for them as that node does: sixteen at most,
+  the lowest after the last block both have.
 - **The best header chain is held in memory** from the lowest block the
   application lacks: up to the whole chain, some hundred bytes a block, for
   the first download of a main network.

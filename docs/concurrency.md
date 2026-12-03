@@ -105,8 +105,8 @@ Three things are shared between driven connections:
 - **The memo of the headers** (`Memo`, in `Shared`): what the steps have
   read of the headers that cannot change, in one `IORef` that each step
   reads and adds to with `atomicModifyIORef'`: the node of a stored header,
-  the locator of a block, and whether a block is on the chain of a given
-  tip. Each entry is a function of hashes alone, so two connections that
+  the locator of a block, the ancestor of a block at a height, and whether
+  a block is on the chain of a given tip. Each entry is a function of hashes alone, so two connections that
   read the same block at once write the same value, and a step that reads
   an entry that another just replaced reads it again from the store. The
   best header, the tip and the status of blocks, which change, are not in
