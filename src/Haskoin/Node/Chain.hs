@@ -102,6 +102,7 @@ module Haskoin.Node.Chain
     chainCommitHeaders,
     chainNewHeadersSync,
     chainLocator,
+    chainHeadersStart,
     chainGetBlock,
     chainGetBest,
     chainGetAncestor,
@@ -139,7 +140,7 @@ import Data.Functor ((<&>))
 import Data.List (isPrefixOf)
 import Data.Int (Int64)
 import Data.List (sortOn)
-import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.String.Conversions (cs)
 import Data.Text (Text)
 import Data.Time.Clock
@@ -309,7 +310,12 @@ withChain cfg action = do
   now <- getCurrentTime
   initChainDB cfg.net (configDB cfg)
   marked <- getMarks (configDB cfg)
-  markNodes <- catMaybes <$> mapM (\h -> runHeaders (configDB cfg) (getBlockHeader h)) marked
+  -- a mark is put only on a header that the store has, and the two are
+  -- deleted together ('purgeChainDB')
+  markNodes <- forM marked $ \h ->
+    runHeaders (configDB cfg) (getBlockHeader h) >>= \case
+      Just n -> return n
+      Nothing -> error ("withChain: the store has a mark on block " <> cs (blockHashToHex h) <> " and not its header")
   st <-
     newTVarIO
       ChainState
@@ -374,7 +380,7 @@ chainMessage ch = \case
       if now `diffUTCTime` blockTime best < 24 * 3600
         then do
           update ch (peerConnectedIdle p)
-          sendGetHeaders ch now p =<< startOf ch best
+          sendGetHeaders ch now p =<< chainHeadersStart ch best
         else do
           update ch (peerConnected p)
           syncNext ch
@@ -505,7 +511,9 @@ lowWorkFrom ch par threshold = case headersSyncParams net of
   Nothing -> return Nothing
   Just params -> do
     seed <- SyncSeed <$> randomIO <*> randomIO <*> randomIO
-    start <- either (const par.header.timestamp) id <$> withDB ch (mtp par)
+    -- the median time past fails only when the store lacks an ancestor
+    -- of a stored header, as 'chainGetAncestor' raises for
+    start <- either (error . ("lowWorkFrom: median time past: " <>)) id <$> withDB ch (mtp par)
     loc <- chainLocator ch par
     nowMicros <- (\t -> floor (utcTimeToPOSIXSeconds t * 1000000) :: Int64) <$> getCurrentTime
     case newHeadersSync net params seed par start loc threshold nowMicros of
@@ -696,12 +704,12 @@ syncNext ch = do
           go ps
 
 -- | Ask the syncing peer for the headers after the given block, or after the
--- parent of the best block ('startOf').
+-- parent of the best block ('chainHeadersStart').
 requestHeaders :: Chain -> Peer -> Maybe BlockNode -> IO ()
 requestHeaders ch p after = do
   now <- getCurrentTime
   update ch (refreshSync now p)
-  bn <- maybe (withDB ch getBestBlockHeader >>= startOf ch) return after
+  bn <- maybe (withDB ch getBestBlockHeader >>= chainHeadersStart ch) return after
   sendGetHeaders ch now p bn
 
 -- | Send a peer a request for the headers after the given block, and record
@@ -735,9 +743,24 @@ sendLocator ch now p loc = do
 -- | Where a first request for headers starts: the parent of the best
 -- header, so that a peer at the same tip answers with one header and not
 -- none, and the node learns its best block, as both reference nodes do
--- (@pindexStart->pprev@).
-startOf :: Chain -> BlockNode -> IO BlockNode
-startOf ch best = maybe best id <$> chainGetBlock ch best.header.prev
+-- (@pindexStart->pprev@). The genesis block, which has no parent, is its
+-- own start, as @pindexStart->pprev ? pindexStart->pprev : pindexStart@.
+--
+-- Raises an error when the store lacks the parent of a stored header that
+-- is not the genesis block: the chain process writes a header only with
+-- its parent, so the store is corrupt ('chainGetAncestor').
+chainHeadersStart :: Chain -> BlockNode -> IO BlockNode
+chainHeadersStart ch best
+  | best.height == 0 = return best
+  | otherwise =
+      chainGetBlock ch best.header.prev >>= \case
+        Just par -> return par
+        Nothing ->
+          error . cs $
+            "chainHeadersStart: the store has no parent of block "
+              <> blockHashToHex (headerHash best.header)
+              <> " at height "
+              <> cs (show best.height)
 
 -- | The time of a header.
 blockTime :: BlockNode -> UTCTime
@@ -843,9 +866,15 @@ commitHeaders ch chk = do
   syncNotif ch
 
 -- | The locator of a block: the hashes that a @getheaders@ for what comes
--- after it carries. Empty for a block whose ancestors the chain lacks.
+-- after it carries.
+--
+-- Raises an error, naming the missing block, when the store lacks an
+-- ancestor of the block, as 'chainGetAncestor' does: for a header that the
+-- chain stored this means a corrupt store. It was an empty locator, which
+-- a peer answers with the headers from the genesis block: a wrong answer
+-- given silently.
 chainLocator :: Chain -> BlockNode -> IO [BlockHash]
-chainLocator ch bn = either (const []) id <$> withDB ch (blockLocator bn)
+chainLocator ch bn = either (error . ("chainLocator: " <>)) id <$> withDB ch (blockLocator bn)
 
 -- | Validate and store a run of headers, and publish the best block if it
 -- changed. Returns the node of the last header.
@@ -928,13 +957,17 @@ lowestMark ch ms n = do
 tipsOf :: Chain -> [BlockNode] -> IO [ChainTip]
 tipsOf ch ms = do
   hashes <- getTips (configDB ch.config)
-  nodes <- catMaybes <$> mapM (chainGetBlock ch) hashes
+  -- the tips are written with their headers, and the genesis block is
+  -- never marked ('markInvalid'), so every lookup finds its header
+  nodes <- forM hashes $ \h -> chainGetBlock ch h >>= maybe (missing "tip" h) return
   forM nodes $ \n ->
     lowestMark ch ms n >>= \case
       Nothing -> return ChainTip {node = n, invalid = False, valid = n}
       Just m -> do
-        par <- maybe (genesisNode ch.config.net) id <$> chainGetBlock ch m.header.prev
+        par <- chainGetBlock ch m.header.prev >>= maybe (missing "parent of a marked block" m.header.prev) return
         return ChainTip {node = n, invalid = True, valid = par}
+  where
+    missing what h = error ("tipsOf: the store has no header for the " <> what <> " " <> cs (blockHashToHex h))
 
 -- | The best header that no mark covers (@RecalculateBestHeader@): the
 -- valid tip of the application if it is not marked, then the valid part of
@@ -1154,6 +1187,10 @@ chainGetAncestorEither ch h bn = withDB ch (getAncestorEither h bn)
 -- | Get parents of t'BlockNode' starting at 'BlockHeight' from chain process.
 -- The result is in ascending order, from the block at the given height up to
 -- the parent of the given node, which is not included.
+--
+-- Raises an error, naming the missing block, when the store lacks a parent
+-- on the way down, as 'chainGetAncestor' does. It returned the parents
+-- found so far, a list that silently started above the height asked for.
 chainGetParents ::
   Chain -> BlockHeight -> BlockNode -> IO [BlockNode]
 chainGetParents ch height = go []
@@ -1162,7 +1199,12 @@ chainGetParents ch height = go []
       | height >= b.height = return acc
       | otherwise =
           chainGetBlock ch b.header.prev >>= \case
-            Nothing -> return acc
+            Nothing ->
+              error . cs $
+                "chainGetParents: the store has no parent of block "
+                  <> blockHashToHex (headerHash b.header)
+                  <> " at height "
+                  <> cs (show b.height)
             Just p -> go (p : acc) p
 
 -- | Get last common block from chain process: the most recent block that is an
