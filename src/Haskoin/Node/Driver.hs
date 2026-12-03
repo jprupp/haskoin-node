@@ -649,6 +649,11 @@ gather b app key w = do
   t <- getPOSIXTime
   bestNode <- b.best
   tipHash <- app.tip
+  -- A tip of the application that the chain lacks is taken as the genesis
+  -- block, as 'Haskoin.Node.Chain.chainActiveTip' is before it is told:
+  -- the node then serves no block of its own, the cautious answer. The
+  -- application validates only blocks of the chain, so this happens only
+  -- when the headers were deleted under it, and the downloader says so.
   tipNode <- fromMaybe (genesisNode b.net) <$> b.header tipHash
   ibd <- app.initialBlockDownload
   let tipH = headerHash tipNode.header
@@ -679,22 +684,32 @@ gather b app key w = do
   ranged <- case w.after of
     Nothing -> return []
     Just (loc, n) -> do
+      -- no block of the locator on the chain: the fork is the genesis
+      -- block, as @FindForkInGlobalIndex@ returns @m_chain.Genesis()@
       let fork = maybe 0 (.height) (find (.inActiveChain) (mapMaybe (fmap snd . (`Map.lookup` known0)) loc))
           top = min tipNode.height (fork + fromIntegral n)
+          -- the blocks below the tip are in the store, with their parents
+          -- ('Haskoin.Node.Chain.chainGetAncestor' raises otherwise)
           back bn acc
             | bn.height <= fork = return acc
             | otherwise =
                 b.header bn.header.prev >>= \case
-                  Nothing -> return (bn : acc)
+                  Nothing -> error ("gather: the store has no parent of block " <> show (headerHash bn.header))
                   Just p -> back p (bn : acc)
       if top <= fork
         then return []
-        else b.ancestor top tipNode >>= maybe (return []) (`back` [])
+        else
+          b.ancestor top tipNode >>= \case
+            Just a -> back a []
+            -- top is at most the height of the tip
+            Nothing -> error ("gather: no ancestor at height " <> show top <> " under the tip")
+  -- the information on the tip and the best header, which 'known0' holds
+  -- as well: both were among the blocks asked for
+  tipInfo <- info tipNode
+  bestInfo <- info bestNode
   let rangeInfos = [(bn, toInfo bn P.HaveData True) | bn <- ranged]
       known = Map.union known0 (Map.fromList [(i.hash, (bn, i)) | (bn, i) <- rangeInfos])
       active = Map.fromList [(i.height, i) | (_, i) <- Map.elems known, i.inActiveChain]
-      tipInfo = maybe (toInfo tipNode P.HaveData True) snd (Map.lookup tipH known)
-      bestInfo = maybe (toInfo bestNode P.HeaderOnly False) snd (Map.lookup (headerHash bestNode.header) known)
   located <- locatorsOf (bestNode : [bn | h <- nub w.locators, Just (bn, _) <- [Map.lookup h known]])
   bodies <- fetch app.blockBytes (nub w.bodies)
   compacts <- fetch app.compactBlock (nub w.compacts)
@@ -731,10 +746,16 @@ gather b app key w = do
     fetch f ks = Map.fromList . catMaybes <$> mapM (\k -> fmap (k,) <$> f k) ks
     -- The locator of a block, and that of its parent, which is where a
     -- node starts when it asks for the headers after its best one.
+    -- The genesis block has no parent, and no locator of one.
     locatorsOf nodes = fmap (Map.fromList . concat) . forM nodes $ \bn -> do
       own <- b.locator bn
-      parent <- b.header bn.header.prev
-      up <- maybe (return []) b.locator parent
+      up <-
+        if bn.height == 0
+          then return []
+          else
+            b.header bn.header.prev >>= \case
+              Just parent -> b.locator parent
+              Nothing -> error ("gather: the store has no parent of block " <> show (headerHash bn.header))
       return [(headerHash bn.header, own), (bn.header.prev, up)]
 
 toInfo :: BlockNode -> P.BlockStatus -> Bool -> P.BlockInfo
