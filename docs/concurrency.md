@@ -61,7 +61,7 @@ The state in the handle:
 
 | State | Changed by | How |
 | --- | --- | --- |
-| `remote` (the model) | `sendMessage`; the reader on `version` | one transaction per message: judge, evaluate, commit |
+| `remote` (the model) | `sendMessage`; the reader on `version` | one transaction per message: judge, force, commit |
 | `pending` (allowance) | up: the reader; down: the router, or the downloader (blocks) | see Allowance |
 | `busy` (reservation) | `reservePeer`, `releasePeer` | one transaction each, rules in `Haskoin.Node.Peer.Lock` |
 | `closing` | `killPeer`; the process as it ends | a flag that only goes from `False` to `True` |
