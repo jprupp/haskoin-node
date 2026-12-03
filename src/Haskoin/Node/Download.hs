@@ -121,7 +121,7 @@ import Data.Int (Int64)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes)
 import Data.Serialize (encode)
 import Data.String.Conversions (cs)
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -323,8 +323,10 @@ data Loop = Loop
     lastUnknown :: !(Map Int BlockHash),
     -- | the best header the machine was told
     bestSeen :: !BlockNode,
-    -- | compact blocks being rebuilt, by peer and hash
-    compacts :: !(Map (Int, BlockHash) CompactBlock),
+    -- | compact blocks being rebuilt, by peer and hash, with the height
+    -- the machine was told for each: the @blocktxn@ that fills one is
+    -- given that height, whatever the chain became since
+    compacts :: !(Map (Int, BlockHash) (CompactBlock, Int)),
     -- | what each peer is
     infos :: !(Map Int PeerInfo),
     -- | ticks since the parking was last swept
@@ -486,7 +488,7 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
       Discard h -> atomically (letGo pk h)
       Rebuild p h ht -> case Map.lookup (p, h) st0.compacts of
         Nothing -> return ()
-        Just cb -> do
+        Just (cb, _) -> do
           c <- app.reconstruct cb >>= fromVerdict h
           atomically (writeTQueue cmds (CmdRebuilt p h ht c))
       Invalid ht h ->
@@ -578,7 +580,7 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
     -- answer names a block of the peer's chain, as Bitcoin Core asks
     askHeaders p = do
       bst <- chainGetBest cfg.node.chain
-      from <- fromMaybe bst <$> chainGetBlock cfg.node.chain bst.header.prev
+      from <- chainHeadersStart cfg.node.chain bst
       loc <- chainLocator cfg.node.chain from
       sendMessage (MGetHeaders GetHeaders {version = myVersion, locator = loc, stop = zero}) p
     message i m st0 = case m of
@@ -608,14 +610,13 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
             _ -> return ()
         st1 <- announced i h st0
         heightOnChain h >>= \case
-          Just ht -> feed (CompactArrived i h ht) st1 {compacts = Map.insert (i, h) cb st1.compacts}
+          Just ht -> feed (CompactArrived i h ht) st1 {compacts = Map.insert (i, h) (cb, ht) st1.compacts}
           Nothing -> return st1
       MBlockTxn bt -> case Map.lookup (i, bt.hash) st0.compacts of
         Nothing -> return st0
-        Just cb -> do
+        Just (cb, ht) -> do
           c <- app.complete cb bt.transactions >>= fromVerdict bt.hash
           whole c
-          ht <- fromMaybe 0 <$> heightOnChain bt.hash
           feed (Filled i bt.hash ht c) st0 {compacts = Map.delete (i, bt.hash) st0.compacts}
       _ -> return st0
     infoOf i st0 = Map.lookup i st0.infos
@@ -660,20 +661,18 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
       common <-
         chainGetAncestor cfg.node.chain bn.height bst >>= \case
           Just a | a == bn -> return bn.height
-          _ -> maybe 0 (.height) <$> chainGetSplitBlock cfg.node.chain bst bn
+          _ -> (.height) <$> splitOf bst bn
       tipWork <- appTipWork
       let enough = bn.work >= tipWork && bn.work >= cfg.net.minimumChainWork
       return Avail {common = fromIntegral common, top = fromIntegral bn.height, enough}
-    appTipWork = do
-      t <- app.tip
-      maybe 0 (.work) <$> chainGetBlock cfg.node.chain t
+    appTipWork = (.work) <$> appTipNode
     -- the best header as the chain has it now: the event may be older than
     -- a header that a peer's message already showed
     newBest st0 = do
       bn <- chainGetBest cfg.node.chain
       if bn == st0.bestSeen then return st0 else newChain bn st0
     newChain bn st0 = do
-      split <- fromMaybe st0.bestSeen <$> chainGetSplitBlock cfg.node.chain st0.bestSeen bn
+      split <- splitOf st0.bestSeen bn
       parents <- chainGetParents cfg.node.chain (split.height + 1) bn
       let hs = map (headerHash . (.header)) (parents <> [bn | bn.height > split.height])
       st1 <- feed (NewChain (fromIntegral split.height) hs) st0 {bestSeen = bn} >>= knownNow
@@ -695,9 +694,34 @@ runLoop cfg app cmds stats storeQ validateQ pk = start
     withPeer st0 i f = forM_ (find ((== i) . snd) st0.peerIds) (f . fst)
     compactVersion :: Word64
     compactVersion = if cfg.net.segWit then 2 else 1
-    tipHeight' = do
+    tipHeight' = fromIntegral . (.height) <$> appTipNode
+    -- The tip of the application, whose header the chain has: the
+    -- application validates only blocks that this thread handed it, from
+    -- the chain. A tip that the chain lacks (a store of headers deleted
+    -- under an application that kept its blocks) is taken as the genesis
+    -- block, as 'chainActiveTip' is before it is told, and said with a
+    -- warning: it counts no block as validated, and the blocks that the
+    -- application has are still never asked for ('Have'). It was height 0
+    -- and work 0, with no word.
+    appTipNode = do
       t <- app.tip
-      maybe 0 (fromIntegral . (.height)) <$> chainGetBlock cfg.node.chain t
+      chainGetBlock cfg.node.chain t >>= \case
+        Just bn -> return bn
+        Nothing -> do
+          logWarn cfg.logger . cs $
+            "The tip of the application, block " <> show t <> ", has no header in the chain: taken as genesis"
+          return (genesisNode cfg.net)
+    -- the last block common to two headers of the store, which share at
+    -- least the genesis block
+    splitOf a b =
+      chainGetSplitBlock cfg.node.chain a b >>= \case
+        Just s -> return s
+        Nothing ->
+          error . cs $
+            "Download: headers of the store with no common block: "
+              <> show (headerHash a.header)
+              <> " and "
+              <> show (headerHash b.header)
     clock :: IO Int64
     clock = round . (* 1000000) <$> getPOSIXTime
     zero = "0000000000000000000000000000000000000000000000000000000000000000"
