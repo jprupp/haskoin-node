@@ -117,6 +117,7 @@ test-suite spec
       Haskoin.Node.Download.RegtestSpec
       Haskoin.Node.DownloadSpec
       Haskoin.Node.Driver.ChainSyncSpec
+      Haskoin.Node.Driver.DownloadSpec
       Haskoin.Node.Driver.ReadsSpec
       Haskoin.Node.DriverSpec
       Haskoin.Node.EvictionSpec
@@ -125,6 +126,7 @@ test-suite spec
       Haskoin.Node.ListenSpec
       Haskoin.Node.Peer.LockSpec
       Haskoin.Node.Peer.RemoteChainSyncSpec
+      Haskoin.Node.Peer.RemoteDownloadSpec
       Haskoin.Node.Peer.RemoteSpec
       Haskoin.Node.Peer.RequestSpec
       Haskoin.Node.PeerMgr.AddressesSpec

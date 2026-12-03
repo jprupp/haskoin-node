@@ -30,23 +30,19 @@ spec = describe "Haskoin.Node.Driver reads" $ do
       it "reads no header for a tick, a ping or a transaction while the tip and the best header stay" $
         withCounted net $ \_ counts feed start -> do
           s <- handshake net feed start
-          let tx = coinbaseTx 9 1
-              inputs =
-                [ ("tick", InTick),
-                  ("ping", InMessage (MPing (Ping 7))),
-                  ("inv of a transaction", InMessage (MInv (Inv [InvVector InvTx (txHash tx).get]))),
-                  ("tx", InMessage (MTx tx))
-                ]
-          seen <- forM inputs $ \(what, i) -> do
-            writeIORef counts mempty
-            _ <- feed s [i]
-            c <- readIORef counts
-            return (what :: String, c {nBest = 0})
-          seen `shouldBe` [(what, mempty) | (what, _) <- inputs]
+          quietSteps counts feed s
+      -- A peer that has the chain of the node and announced its tip: the
+      -- block download looks at the peer on every tick, and finds nothing
+      -- to ask.
+      it "reads no header for those steps from a peer that announced the tip" $
+        withCounted net $ \chain counts feed start -> do
+          s0 <- handshake net feed start
+          bestNow <- chainGetBest chain
+          (s, _) <- feed s0 [InMessage (MInv (Inv [InvVector InvBlock (headerHash bestNow.header).get])), InTick]
+          quietSteps counts feed s
       -- A new header that becomes the tip and the best header: the step of
-      -- the message reads the twenty blocks before it and their place on
-      -- the new chain; the next step the locator of the new best header,
-      -- for all the connections at once; the one after nothing.
+      -- the message reads its parent; the next step the locator of the new
+      -- best header, for all the connections at once; the one after nothing.
       it "reads a new best header once, and then nothing" $
         withCounted net $ \chain counts feed start -> do
           s <- handshake net feed start
@@ -61,7 +57,7 @@ spec = describe "Haskoin.Node.Driver reads" $ do
           (s1, onHeaders) <- counting (InMessage (headersMessage new)) s
           (s2, next) <- counting InTick s1
           (_, later) <- counting InTick s2
-          (onHeaders.nLocator, onHeaders.nHeader <= 120, onHeaders.nAncestor <= 20) `shouldBe` (0, True, True)
+          (onHeaders.nLocator, onHeaders.nHeader <= 2, onHeaders.nAncestor) `shouldBe` (0, True, 0)
           (next.nLocator <= 1, next.nAncestor) `shouldBe` (True, 0)
           later {nBest = 0} `shouldBe` mempty
       -- The initial getheaders to a peer that connected, from the parent
@@ -99,11 +95,29 @@ spec = describe "Haskoin.Node.Driver reads" $ do
           expected <- chainLocator chain lastNode
           [gh.locator | OutMessage (MGetHeaders gh) <- out] `shouldBe` [expected]
           -- each header of the message is looked up (2000 reads that find
-          -- nothing), then the twenty blocks before it and their place, and
-          -- the entries below its parent, a walk of the store each: 2119
+          -- nothing), then its parent and the entries below it, a walk of
+          -- the store each: 2015
           c.nLocator `shouldBe` 0
-          c.nHeader `shouldSatisfy` (< 2200)
+          c.nHeader `shouldSatisfy` (< 2050)
   sameAnswersSpec
+
+-- | A tick, a ping, the inv of a transaction and the transaction, each
+-- read no header.
+quietSteps :: IORef Counts -> Feed -> Session -> Expectation
+quietSteps counts feed s = do
+  let tx = coinbaseTx 9 1
+      inputs =
+        [ ("tick", InTick),
+          ("ping", InMessage (MPing (Ping 7))),
+          ("inv of a transaction", InMessage (MInv (Inv [InvVector InvTx (txHash tx).get]))),
+          ("tx", InMessage (MTx tx))
+        ]
+  seen <- forM inputs $ \(what, i) -> do
+    writeIORef counts mempty
+    _ <- feed s [i]
+    c <- readIORef counts
+    return (what :: String, c {nBest = 0})
+  seen `shouldBe` [(what, mempty) | (what, _) <- inputs]
 
 -- | The memo of the connections against the reads of the backend. A chain
 -- of two branches in a temporary database grows, its best header moves
@@ -159,11 +173,16 @@ sameAnswersSpec =
                 let w =
                       Wanted
                         { lookups = map pick g.lookupsAt <> [unknown],
-                          walks = map pick g.walksAt,
                           after = (\(is, n) -> (map pick is, n)) <$> g.afterAt,
                           locators = map pick g.locatorsAt,
                           locating = g.locate,
                           below = Nothing,
+                          fresh = Nothing,
+                          tops = map pick g.topsAt,
+                          common = pick <$> g.commonAt,
+                          announced = map pick g.announcedAt,
+                          flyingHere = [],
+                          limited = False,
                           bodies = [],
                           compacts = [],
                           txids = [],
@@ -191,7 +210,9 @@ data Event
 -- | What a step wants, as positions among the stored headers.
 data Asked = Asked
   { lookupsAt :: ![Int],
-    walksAt :: ![Int],
+    topsAt :: ![Int],
+    commonAt :: !(Maybe Int),
+    announcedAt :: ![Int],
     afterAt :: !(Maybe ([Int], Int)),
     locatorsAt :: ![Int],
     locate :: !Bool
@@ -216,6 +237,8 @@ instance Arbitrary Events where
               fmap Gather $
                 Asked
                   <$> resize 4 (listOf position)
+                  <*> resize 2 (listOf position)
+                  <*> oneof [return Nothing, Just <$> position]
                   <*> resize 2 (listOf position)
                   <*> oneof [return Nothing, (\a b -> Just (a, b)) <$> resize 3 (listOf position) <*> choose (1, 30)]
                   <*> resize 3 (listOf position)

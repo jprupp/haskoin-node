@@ -41,7 +41,9 @@
 -- Most of what a step reads is the same from one step to the next: the best
 -- header, the tip, the blocks that the state of the connection names. What
 -- of it cannot change is kept in a memo that the connections share
--- (@Memo@), and so a step that names no new block reads no header.
+-- (@Memo@), and so a step that names no new block reads no header. The
+-- ancestors that the machines ask about are kept there too: the window of
+-- the block download of a peer that is ahead is read once ('gather').
 --
 -- Listing the questions by hand was chosen over the two ways to avoid it. An
 -- index of every header in memory would answer any question purely, at the
@@ -125,15 +127,15 @@ module Haskoin.Node.Driver
 where
 
 import Control.Concurrent.STM
-import Control.Monad (forM, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.Bits (complement, (.&.), (.|.))
 import Data.ByteString (ByteString)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -223,8 +225,9 @@ newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newIORef 
 
 -- | What the connections have read of the headers of the node, kept
 -- because none of it can change: the node of a stored header, the locator
--- of a block, and whether a block is on the chain that ends at a tip. Each
--- of them is a function of hashes alone. A hash names one header, whose
+-- of a block, the ancestor of a block at a height, and whether a block is
+-- on the chain that ends at a tip. Each of them is a function of hashes
+-- alone. A hash names one header, whose
 -- height, work and ancestors it fixes; so it fixes the locator, and a tip
 -- fixes its chain. What can change is never kept: the best header and the
 -- tip themselves, which are read on every step, and the status of a block
@@ -252,18 +255,30 @@ data Memo = Memo
     -- | the tip of the application that 'memoOnTip' is about
     memoTip :: !BlockHash,
     -- | whether a block is on the chain of 'memoTip'
-    memoOnTip :: !(Map BlockHash Bool)
+    memoOnTip :: !(Map BlockHash Bool),
+    -- | the ancestor of a block at a height
+    memoAncestors :: !(Map (BlockHash, BlockHeight) BlockNode)
   }
 
 emptyMemo :: Memo
-emptyMemo = Memo {memoNodes = Map.empty, memoLocators = Map.empty, memoTip = zeroHash, memoOnTip = Map.empty}
+emptyMemo =
+  Memo
+    { memoNodes = Map.empty,
+      memoLocators = Map.empty,
+      memoTip = zeroHash,
+      memoOnTip = Map.empty,
+      memoAncestors = Map.empty
+    }
   where
     zeroHash = "0000000000000000000000000000000000000000000000000000000000000000"
 
--- | The most entries of each map of a t'Memo'.
-maxNodes, maxLocators :: Int
-maxNodes = 4096
+-- | The most entries of each map of a t'Memo'. The ancestors hold the
+-- window of the block download of each peer that is ahead, up to 1025
+-- heights, whose place against the tip is kept too: room for many peers.
+maxNodes, maxLocators, maxAncestors :: Int
+maxNodes = 65536
 maxLocators = 64
+maxAncestors = 65536
 
 -- | How a step reads the headers: straight from the t'Backend', or through
 -- the memo of the connections ('memoised'). The two give the same answers,
@@ -275,7 +290,12 @@ data Reads = Reads
     -- | whether the block is on the chain that ends at the tip, the second
     onChain :: BlockNode -> BlockNode -> IO Bool,
     -- | the locator of a block
-    locatorOf :: BlockNode -> IO [BlockHash]
+    locatorOf :: BlockNode -> IO [BlockHash],
+    -- | @ancestorsUp b lo hi@: the ancestors of the block at the heights from
+    -- @lo@ to @hi@, the oldest first, with @hi@ below the height of the
+    -- block: one walk of the skip pointers to @hi@, and the parents down
+    -- from there
+    ancestorsUp :: BlockNode -> BlockHeight -> BlockHeight -> IO [BlockNode]
   }
 
 -- | The reads of the backend.
@@ -284,8 +304,31 @@ direct b =
   Reads
     { node = b.header,
       onChain = \bn tipNode -> placed bn tipNode ((== Just bn) <$> b.ancestor bn.height tipNode),
-      locatorOf = b.locator
+      locatorOf = b.locator,
+      ancestorsUp = \bn lo hi -> walkDown b b.header bn lo hi
     }
+
+-- | The ancestors of a block from height @hi@ down to @lo@, returned oldest
+-- first: the ancestor at @hi@ ('ancestor' of the backend, which follows the
+-- skip pointers), then each parent read with the given function. The store
+-- holds every ancestor of a header it holds ('Haskoin.Node.Chain.chainGetAncestor'
+-- raises otherwise), so a missing one is a corrupt store.
+walkDown :: Backend -> (BlockHash -> IO (Maybe BlockNode)) -> BlockNode -> BlockHeight -> BlockHeight -> IO [BlockNode]
+walkDown b readNode bn lo hi
+  | hi < lo = return []
+  | hi + 1 == bn.height = go bn []
+  | otherwise =
+      b.ancestor hi bn >>= \case
+        Nothing -> error ("walkDown: no ancestor at height " <> show hi <> " of block " <> show (headerHash bn.header))
+        Just top -> go top []
+  where
+    keepIf x acc = if x.height <= hi then x : acc else acc
+    go x acc
+      | x.height <= lo = return (keepIf x acc)
+      | otherwise =
+          readNode x.header.prev >>= \case
+            Just p -> go p (keepIf x acc)
+            Nothing -> error ("walkDown: the store has no parent of block " <> show (headerHash x.header))
 
 -- | Where a block is against a tip, by height first: only a block below the
 -- tip needs the walk, given as the last argument.
@@ -327,9 +370,29 @@ memoised b =
           Nothing -> do
             l <- b.locator bn
             keep $ \m -> m {memoLocators = bounded maxLocators h l m.memoLocators}
-            return l
+            return l,
+      ancestorsUp = \bn lo hi -> do
+        let h = headerHash bn.header
+        kept <- lookFor (\m -> mapM (\k -> Map.lookup (h, k) m.memoAncestors) [lo .. hi])
+        case kept of
+          Just ns -> return ns
+          Nothing -> do
+            ns <- walkDown b readNode bn lo hi
+            keep $ \m ->
+              let start = if Map.size m.memoAncestors + length ns > maxAncestors then Map.empty else m.memoAncestors
+               in m {memoAncestors = foldl' (\acc n -> Map.insert (h, n.height) n acc) start ns}
+            return ns
     }
   where
+    readNode h =
+      lookFor (Map.lookup h . (.memoNodes)) >>= \case
+        Just bn -> return (Just bn)
+        Nothing ->
+          b.header h >>= \case
+            Nothing -> return Nothing
+            Just bn -> do
+              keep $ \m -> m {memoNodes = bounded maxNodes h bn m.memoNodes}
+              return (Just bn)
     ref = case b.shared of Shared _ _ r -> r
     lookFor :: (Memo -> a) -> IO a
     lookFor f = f <$> readIORef ref
@@ -595,6 +658,14 @@ data View = View
     -- | blocks of the state whose locators the machine may ask for, besides
     -- those of the best header and the tip
     stateLocators :: ![BlockHash],
+    -- | the best block of the peer, the last block announced by it that the
+    -- node did not know, and the best header sent to it
+    stateTops :: ![BlockHash],
+    -- | the last block in common with the peer
+    stateCommon :: !(Maybe BlockHash),
+    -- | the peer serves the last blocks only, and the block download skips
+    -- the older ones (Bitcoin Core)
+    limitedPeer :: !Bool,
     -- | blocks waiting to be announced, which may go as compact blocks
     stateAnnounced :: ![BlockHash],
     -- | transactions waiting to be announced
@@ -643,6 +714,9 @@ view = \case
             -- the chain sync of an outbound peer asks from the parent of
             -- its header, and the low-work sync from where it started
             stateLocators = catMaybes [b.chainSync.workHeader, b.lowWorkSync],
+            stateTops = catMaybes [b.bestKnownBlock, b.lastUnknownBlock, b.bestHeaderSent],
+            stateCommon = b.lastCommonBlock,
+            limitedPeer = s.theirServices .&. nodeNetwork == 0 && s.theirServices .&. nodeNetworkLimited /= 0,
             stateAnnounced = b.forHeadersRelay,
             stateTxs = maybe [] (.toSend) s.txRelay,
             wantsMempool = maybe False (.sendMempool) s.txRelay,
@@ -671,7 +745,13 @@ view = \case
             -- changes: they are looked up again on every step, or a block
             -- that the application took since is asked for at each tick.
             stateBlocks =
-              catMaybes [b.lastUnknown, b.hashContinue, (.hash) <$> b.bestKnown, (.hash) <$> b.lastCommon]
+              catMaybes
+                [ b.lastUnknown,
+                  b.hashContinue,
+                  (.hash) <$> b.bestKnown,
+                  (.hash) <$> b.lastCommon,
+                  (.hash) <$> b.bestHeaderSent
+                ]
                 <> map (.inFlightHash) b.inFlight
                 <> b.toAnnounce
                 <> b.blockInvs
@@ -679,6 +759,9 @@ view = \case
             -- the chain sync of an outbound peer asks from the parent of
             -- its header
             stateLocators = maybe [] (\w -> [w.hash]) b.chainSync.workHeader,
+            stateTops = catMaybes [(.hash) <$> b.bestKnown, b.lastUnknown, (.hash) <$> b.bestHeaderSent],
+            stateCommon = (.hash) <$> b.lastCommon,
+            limitedPeer = False,
             stateAnnounced = b.toAnnounce,
             stateTxs = s.relay.txsToSend,
             wantsMempool = s.relay.sendMempool,
@@ -696,8 +779,6 @@ partialOf c h = case c of
 data Wanted = Wanted
   { -- | blocks to look up
     lookups :: ![BlockHash],
-    -- | blocks whose ancestors, twenty of them, are looked up too
-    walks :: ![BlockHash],
     -- | a locator, and how many heights of the chain of the application
     -- after its fork to look up
     after :: !(Maybe ([BlockHash], Int)),
@@ -715,6 +796,25 @@ data Wanted = Wanted
     -- builds its locator from the headers of the message and the entries
     -- at or below the parent (@locatorBelow@ of the environment)
     below :: !(Maybe (BlockHash, Int)),
+    -- | the parent of the first header of a @headers@ or @cmpctblock@
+    -- message and the hashes of its headers, the oldest first: the machine
+    -- adds them to its index for the step, and may take the last for the
+    -- best block of the peer, compare it with the tip and fetch the blocks
+    -- below it (see 'gather')
+    fresh :: !(Maybe (BlockHash, [BlockHash])),
+    -- | blocks that may be or become the best block of the peer, or the best
+    -- header sent to it, against which the machine asks whether the peer
+    -- has a block (@PeerHasHeader@), and from which it downloads
+    tops :: ![BlockHash],
+    -- | the last block in common with the peer that the machine keeps
+    common :: !(Maybe BlockHash),
+    -- | blocks queued for announcement, whose place under the 'tops' the
+    -- machine asks, and that of their parents
+    announced :: ![BlockHash],
+    -- | the blocks asked of the peer by this connection
+    flyingHere :: ![BlockHash],
+    -- | the peer serves the last blocks only (Bitcoin Core)
+    limited :: !Bool,
     -- | blocks whose data may be sent
     bodies :: ![BlockHash],
     -- | blocks that may be sent as compact blocks
@@ -730,11 +830,16 @@ nothingWanted :: Wanted
 nothingWanted =
   Wanted
     { lookups = [],
-      walks = [],
       after = Nothing,
       locators = [],
       locating = False,
       below = Nothing,
+      fresh = Nothing,
+      tops = [],
+      common = Nothing,
+      announced = [],
+      flyingHere = [],
+      limited = False,
       bodies = [],
       compacts = [],
       txids = [],
@@ -778,10 +883,12 @@ wantedFor = \case
     MInv (Inv ivs)
       | length ivs > maxInv -> nothingWanted
       | otherwise ->
-          nothingWanted
-            { lookups = [BlockHash iv.invHash | iv <- ivs, isBlockInv iv.invType],
-              txids = [TxHash iv.invHash | iv <- ivs, isTxInv iv.invType]
-            }
+          let bs = [BlockHash iv.invHash | iv <- ivs, isBlockInv iv.invType]
+           in nothingWanted
+                { lookups = bs,
+                  tops = bs,
+                  txids = [TxHash iv.invHash | iv <- ivs, isTxInv iv.invType]
+                }
     MHeaders (Headers hs)
       | length hs > maxHeaders -> nothingWanted
       | otherwise ->
@@ -793,16 +900,24 @@ wantedFor = \case
               lastOne = map headerHash (drop (length headers - 1) headers)
            in nothingWanted
                 { lookups = prevs <> map headerHash headers,
-                  walks = prevs,
                   locators = prevs <> lastOne,
-                  below = if length headers == maxHeaders then (,length headers) <$> listToMaybe prevs else Nothing
+                  below = if length headers == maxHeaders then (,length headers) <$> listToMaybe prevs else Nothing,
+                  fresh = (,map headerHash headers) <$> listToMaybe prevs,
+                  tops = lastOne
                 }
-    MBlock b -> nothingWanted {lookups = [headerHash b.header, b.header.prev]}
+    MBlock b ->
+      nothingWanted
+        { lookups = [headerHash b.header, b.header.prev],
+          tops = [headerHash b.header],
+          announced = [headerHash b.header]
+        }
     MCompactBlock cb ->
       nothingWanted
         { lookups = [headerHash cb.header, cb.header.prev],
-          walks = [cb.header.prev],
-          locators = [cb.header.prev]
+          locators = [cb.header.prev],
+          fresh = Just (cb.header.prev, [headerHash cb.header]),
+          tops = [headerHash cb.header],
+          announced = [headerHash cb.header]
         }
     MGetBlockTxn r -> nothingWanted {lookups = [r.hash], bodies = [r.hash]}
     MBlockTxn bt -> nothingWanted {lookups = [bt.hash]}
@@ -812,7 +927,12 @@ wantedFor = \case
   InFrame _ -> nothingWanted
   InTick -> nothingWanted
   InNotice n -> case n of
-    NewTip hs -> nothingWanted {lookups = map headerHash hs, compacts = map headerHash (drop (length hs - 1) hs)}
+    NewTip hs ->
+      nothingWanted
+        { lookups = map headerHash hs,
+          compacts = map headerHash (drop (length hs - 1) hs),
+          announced = map headerHash hs
+        }
     RequestBlock h -> nothingWanted {lookups = [h]}
     _ -> nothingWanted
 
@@ -828,6 +948,8 @@ data Answers = Answers
     -- | the entries of a locator at or below a block, by the block and the
     -- height of the locator ('below' of t'Wanted')
     locatedBelow :: !(Map (BlockHash, BlockHeight) [BlockHash]),
+    -- | the ancestor of a block at a height (@ancestorOf@ of the environment)
+    ancestors :: !(Map (BlockHash, BlockHeight) P.BlockInfo),
     blockBodies :: !(Map BlockHash ByteString),
     compactBlocks :: !(Map BlockHash CompactBlock),
     transactions :: !(Map TxHash Tx),
@@ -846,6 +968,31 @@ sameAnswers a b = a {now = 0} == b {now = 0}
 -- | Read what a step wants, through the memo of the connections (see
 -- @Memo@). While the tip and the best header stay, a step whose input
 -- names no new block reads no header: a tick, a ping, a transaction.
+--
+-- The environment that the machine gets is pure, so what it may ask is
+-- read before the step, from the state of the connection and the input,
+-- as the machine itself will look:
+--
+-- * the blocks of its state, of the input and of the queues, the tip and
+--   the best header (@lookupBlock@, @headerOf@);
+-- * the locators of the tip, the best header, the blocks of a @headers@
+--   message, the header of the chain-sync check and the start of a
+--   low-work sync, each with its parent (@locatorFrom@), and those below
+--   the parent of a full @headers@ message (@locatorBelow@);
+-- * the heights after the fork of the locator of a @getheaders@ or
+--   @getblocks@ (@blockAtHeight@);
+-- * every ancestor that a machine asks about (@ancestorOf@): those of the
+--   blocks of its state, of the queues and of the input, for the
+--   announcements, the block download, the direct fetch and the fork of a
+--   locator, at the heights that the code of the machines reaches, which
+--   @ancestorsFor@ follows step by step. The questions of a machine are
+--   about blocks it holds or is given, and the answers depend on hashes
+--   alone, so a walk of the same code in IO over the same state reads
+--   them all; a step that asks one more raises, loudly, instead of
+--   taking a wrong answer. The ancestors are kept in the memo by block
+--   and height, as one never changes: the window of a peer that is ahead
+--   is read once, some 34 reads of the store, and later steps only ask
+--   the application the status of its blocks.
 gather :: Backend -> Application n -> Int -> Wanted -> IO Answers
 gather b = gatherWith (memoised b) b
 
@@ -875,20 +1022,11 @@ gatherWith rd b app key w = do
         status <- app.blockStatus h
         inChain <- rd.onChain bn tipNode
         return (toInfo bn status inChain)
-      -- a block and its ancestors, so many of them
-      walk :: Int -> BlockHash -> IO [BlockNode]
-      walk n h
-        | n <= 0 = return []
-        | otherwise =
-            rd.node h >>= \case
-              Nothing -> return []
-              Just bn -> (bn :) <$> walk (n - 1) bn.header.prev
-  named <- catMaybes <$> mapM rd.node (nub (w.lookups <> w.locators))
-  walked <- concat <$> mapM (walk 20) (nub w.walks)
+  named <- catMaybes <$> mapM rd.node (nub (w.lookups <> w.locators <> w.tops <> w.announced <> maybeToList w.common))
   tipInfo <- info tipNode
   bestInfo <- if bestNode == tipNode then return tipInfo else info bestNode
   let ends = Map.fromList [(i.hash, (bn, i)) | (bn, i) <- [(tipNode, tipInfo), (bestNode, bestInfo)]]
-      rest = Map.fromList [(headerHash n.header, n) | n <- named <> walked]
+      rest = Map.fromList [(headerHash n.header, n) | n <- named]
   infos <- forM (Map.elems (Map.difference rest ends)) $ \bn -> (bn,) <$> info bn
   let known0 = Map.union ends (Map.fromList [(i.hash, (bn, i)) | (bn, i) <- infos])
   -- The heights after the fork of a locator, on the chain of the
@@ -919,6 +1057,9 @@ gatherWith rd b app key w = do
   let rangeInfos = [(bn, toInfo bn P.HaveData True) | bn <- ranged]
       known = Map.union known0 (Map.fromList [(i.hash, (bn, i)) | (bn, i) <- rangeInfos])
       active = Map.fromList [(i.height, i) | (_, i) <- Map.elems known, i.inActiveChain]
+  others <- case b.shared of
+    Shared v _ _ -> Map.elems . Map.delete key <$> readTVarIO v
+  ancestors <- ancestorsFor rd tipNode known ranged others info w
   located <-
     if w.locating
       then locatorsOf (bestNode : tipNode : [bn | h <- nub w.locators, Just (bn, _) <- [Map.lookup h known]])
@@ -946,8 +1087,6 @@ gatherWith rd b app key w = do
   -- one that they named by the id of its witness form.
   rates <- fetch app.feeRate (nub (wantedTxs <> map txHash (Map.elems transactions <> wholePool)))
   minFee <- app.minFeeRate
-  others <- case b.shared of
-    Shared v _ _ -> Map.elems . Map.delete key <$> readTVarIO v
   return
     Answers
       { now = floor (t * 1000000),
@@ -958,6 +1097,7 @@ gatherWith rd b app key w = do
         active,
         located,
         locatedBelow,
+        ancestors,
         blockBodies = bodies,
         compactBlocks = compacts,
         transactions,
@@ -983,6 +1123,206 @@ gatherWith rd b app key w = do
               Just parent -> rd.locatorOf parent
               Nothing -> error ("gather: the store has no parent of block " <> show (headerHash bn.header))
       return [(headerHash bn.header, own), (bn.header.prev, up)]
+
+-- | A block whose ancestors the machine may ask about: one of the store,
+-- or the last header of a message, which the machine adds to its index for
+-- the step, given by the parent of its first header, its height and the
+-- hashes of the headers by height.
+data Top
+  = Stored !BlockNode
+  | Fresh !BlockNode !BlockHeight !(Map BlockHeight BlockHash)
+
+-- | The height of the block itself.
+topHeight :: Top -> BlockHeight
+topHeight = \case
+  Stored s -> s.height
+  Fresh _ h _ -> h
+
+-- | The most blocks in flight from a peer (@MAX_BLOCKS_IN_TRANSIT_PER_PEER@
+-- of both nodes), the window of the block download after the last block in
+-- common (@BLOCK_DOWNLOAD_WINDOW@), and the depth below the best block of
+-- a peer that serves the last blocks only, under which it is not asked
+-- (@NODE_NETWORK_LIMITED_MIN_BLOCKS@ less two, Bitcoin Core).
+maxInFlight, downloadWindow, limitedDepth :: BlockHeight
+maxInFlight = 16
+downloadWindow = 1024
+limitedDepth = 286
+
+-- | Every ancestor that the machines can ask about in a step
+-- (@ancestorOf@ of the environment), by the block and the height. The
+-- machines ask about blocks of their state, of the queues and of the
+-- input, for these reasons, in the order of the code below:
+--
+-- * @PeerHasHeader@: whether a block queued for announcement, or the block
+--   of a @block@ or @cmpctblock@ message (@NewPoWValidBlock@), or the
+--   parent of either, is under the best block of the peer or the best
+--   header sent to it; and the parent of each queued block.
+-- * The block download (@FindNextBlocksToDownload@), from each block that
+--   may be the best of the peer after the step and has the work of the tip
+--   at least: the fork with the tip, found by bisection
+--   (@LastCommonAncestor@), from the tip, from its ancestor at the height
+--   of the block (Bitcoin Cash Node) and from the last block in common
+--   kept, which is checked to be an ancestor (Bitcoin Core); then the
+--   blocks above each fork, oldest first, as far as the walk of the machine
+--   can go: past every block that the node has, that is on the active
+--   chain or in flight from any peer, or too deep for a peer that serves
+--   the last blocks only, and up to 16 others, a block marked invalid, or
+--   the end of the window of 1024. The walk is read in slices of 32
+--   heights, each one walk of the skip pointers and its parents.
+-- * The direct fetch after new headers: the parents from that of the first
+--   header down to the active chain, or past 16 blocks to fetch.
+-- * @FindForkInGlobalIndex@ of Bitcoin Cash Node: whether the tip is under
+--   a block of the locator of a @getheaders@ or @getblocks@ above it.
+--
+-- Where the machine stops sooner (fewer than 16 free slots, a peer without
+-- witness data, no direct fetch at all), this reads further: what it reads
+-- is a superset of what the machine asks. The bisection is that of
+-- 'P.lastCommonAncestor', so it asks the same heights. The hashes are kept
+-- in the memo of the connections, and only the status of each block is
+-- asked for on every step. A height that the machine asks and this does
+-- not read is an error of the environment, loud, never a walk that ends
+-- early.
+ancestorsFor ::
+  Reads ->
+  BlockNode ->
+  Map BlockHash (BlockNode, P.BlockInfo) ->
+  [BlockNode] ->
+  [Summary] ->
+  (BlockNode -> IO P.BlockInfo) ->
+  Wanted ->
+  IO (Map (BlockHash, BlockHeight) P.BlockInfo)
+ancestorsFor rd tipNode known ranged others info w = do
+  asked <- newIORef (Map.empty :: Map (BlockHash, BlockHeight) BlockNode)
+  statuses <- newIORef (Map.empty :: Map BlockHash P.BlockInfo)
+  let nodeOf h = fst <$> Map.lookup h known
+      -- the information on a block, read once in the step
+      infoOf bn = case Map.lookup (headerHash bn.header) known of
+        Just (_, i) -> return i
+        Nothing ->
+          Map.lookup (headerHash bn.header) <$> readIORef statuses >>= \case
+            Just i -> return i
+            Nothing -> do
+              i <- info bn
+              modifyIORef' statuses (Map.insert i.hash i)
+              return i
+      -- the ancestors of a stored block at the heights from lo to hi, below
+      -- its own
+      upFrom bn lo hi = do
+        ns <- rd.ancestorsUp bn lo hi
+        modifyIORef' asked $ \m -> foldl' (\acc n -> Map.insert (headerHash bn.header, n.height) n acc) m ns
+        return ns
+      ancTop :: Top -> BlockHeight -> IO BlockHash
+      ancTop top n = case top of
+        Stored s
+          | n >= s.height -> return (headerHash s.header)
+          | otherwise -> map (headerHash . (.header)) <$> upFrom s n n >>= \case
+              [a] -> return a
+              _ -> error "ancestorsFor: one ancestor asked of the store, and not one given"
+        Fresh p _ byHeight
+          | n <= p.height -> ancTop (Stored p) n
+          | otherwise -> case Map.lookup n byHeight of
+              Just a -> return a
+              Nothing -> error ("ancestorsFor: the headers of the message have no height " <> show n)
+      -- the height of the last block in common, by the bisection of
+      -- 'P.lastCommonAncestor', which asks the same heights
+      forkOf a c = do
+        let top = min (topHeight a) (topHeight c)
+            same n = (==) <$> ancTop a n <*> ancTop c n
+            go lo hi
+              | hi - lo <= 1 = return lo
+              | otherwise = do
+                  let mid = lo + (hi - lo) `div` 2
+                  s <- same mid
+                  if s then go mid hi else go lo mid
+        s <- same top
+        if s then return top else go 0 top
+      requested = Set.fromList (w.flyingHere <> concatMap (.flying) others)
+      -- the blocks above a fork that the walk of the block download can
+      -- read, oldest first
+      window top fork = do
+        let windowEnd = fork + downloadWindow
+            maxHeight = min (topHeight top) (windowEnd + 1)
+        case top of
+          Fresh p _ _ ->
+            when (fork + 1 < p.height) $
+              void (upFrom p (fork + 1) (min (p.height - 1) maxHeight))
+          Stored s -> walkFrom s windowEnd (min (s.height - 1) maxHeight) (fork + 1) 0
+      walkFrom s windowEnd hi lo counted
+        | lo > hi || counted >= maxInFlight = return ()
+        | otherwise = do
+            ns <- upFrom s lo (min hi (lo + 31))
+            let step [] c = return (Just c)
+                step (x : more) c = do
+                  i <- infoOf x
+                  if
+                    | i.status == P.Invalid -> return Nothing
+                    | i.status == P.HaveData || i.inActiveChain -> step more c
+                    | Set.member i.hash requested -> step more c
+                    | x.height > windowEnd -> return Nothing
+                    | w.limited && s.height - x.height >= limitedDepth -> step more c
+                    | c + 1 >= maxInFlight -> return Nothing
+                    | otherwise -> step more (c + 1)
+            step ns counted >>= \case
+              Just c -> walkFrom s windowEnd hi (min hi (lo + 31) + 1) c
+              Nothing -> return ()
+      freshTop = case w.fresh of
+        Just (p, hs@(_ : _)) | Just pn <- nodeOf p ->
+          Just (Fresh pn (pn.height + fromIntegral (length hs)) (Map.fromList (zip [pn.height + 1 ..] hs)))
+        _ -> Nothing
+      candidates = [c | h <- nub w.announced, Just c <- [nodeOf h]]
+      servedLast = [headerHash bn.header | bn <- take 1 (reverse ranged)]
+      storedTops = [Stored n | h <- nub (w.tops <> servedLast <> w.announced), Just n <- [nodeOf h]]
+      tops = storedTops <> maybeToList freshTop
+      tipTop = Stored tipNode
+  -- PeerHasHeader, of the blocks queued for announcement and their parents,
+  -- and of the block of a @block@ or @cmpctblock@ message and its parent
+  let around n = n : [n - 1 | n > 0]
+      heights = nub (concatMap (around . (.height)) candidates <> maybe [] (around . topHeight) freshTop)
+  forM_ candidates $ \c -> when (c.height > 0) (void (upFrom c (c.height - 1) (c.height - 1)))
+  forM_ tops $ \top -> forM_ heights $ \n -> when (n < topHeight top) (void (ancTop top n))
+  -- the block download, from each block that may be the best of the peer
+  forM_ tops $ \top -> do
+    let ahead = case top of
+          Stored s -> s.work >= tipNode.work
+          Fresh {} -> True
+    when ahead $ do
+      fromTip <- forkOf top tipTop
+      fromKept <- case w.common >>= nodeOf of
+        Just lc -> do
+          when (lc.height < topHeight top) (void (ancTop top lc.height))
+          f <- forkOf (Stored lc) top
+          return [lc.height, f]
+        Nothing -> return []
+      start <-
+        if topHeight top >= tipNode.height
+          then return tipTop
+          else
+            upFrom tipNode (topHeight top) (topHeight top) >>= \case
+              [a] -> return (Stored a)
+              _ -> error "ancestorsFor: one ancestor of the tip asked, and not one given"
+      fromStart <- forkOf start top
+      forM_ (nub (fromTip : fromStart : fromKept)) (window top)
+  -- the direct fetch: the parents of the first header down to the active
+  -- chain, or until more than 16 blocks to fetch were passed, as the walk
+  -- of the machine stops; counted here from the first header's parent, so
+  -- that this reads as far as the machine can ask, or further
+  let descend x passed = do
+        i <- infoOf x
+        let wanted = i.status /= P.HaveData && not (Set.member i.hash requested)
+            passed' = if wanted then passed + 1 else passed
+        unless (i.inActiveChain || x.height == 0 || passed > maxInFlight) $
+          upFrom x (x.height - 1) (x.height - 1) >>= \case
+            [y] -> descend y passed'
+            _ -> error "ancestorsFor: one parent asked, and not one given"
+  forM_ freshTop $ \case
+    Fresh p _ _ -> descend p (0 :: BlockHeight)
+    Stored _ -> return ()
+  -- FindForkInGlobalIndex of Bitcoin Cash Node: the blocks of the locator of
+  -- a getheaders or getblocks
+  forM_ [bn | h <- maybe [] fst w.after, Just (bn, i) <- [Map.lookup h known], not i.inActiveChain] $ \bn ->
+    when (bn.height > tipNode.height) (void (ancTop (Stored bn) tipNode.height))
+  found <- readIORef asked
+  traverse infoOf found
 
 toInfo :: BlockNode -> P.BlockStatus -> Bool -> P.BlockInfo
 toInfo bn status inChain =
@@ -1016,6 +1356,18 @@ environment b a =
       P.locatorFrom = \h -> case Map.lookup h a.located of
         Just l -> l
         Nothing -> error ("environment: no locator was gathered for block " <> T.unpack (blockHashToHex h)),
+      -- 'gather' reads every ancestor that the machines ask about (see
+      -- @ancestorsFor@); a block at its own height is itself
+      P.ancestorOf = \h n -> case Map.lookup (h, n) a.ancestors of
+        Just i -> i
+        Nothing -> case Map.lookup h a.known of
+          Just (bn, i) | bn.height == n -> i
+          _ ->
+            error $
+              "environment: no ancestor was gathered at height "
+                <> show n
+                <> " of block "
+                <> T.unpack (blockHashToHex h),
       -- asked for only after a full headers message that connects ('below'
       -- of t'Wanted')
       P.locatorBelow = \h n -> case Map.lookup (h, n) a.locatedBelow of
@@ -1204,6 +1556,11 @@ stepOn b key m app c input = do
         asked
           { lookups = asked.lookups <> v0.stateBlocks <> queuedBlocks,
             locators = asked.locators <> v0.stateLocators,
+            tops = asked.tops <> v0.stateTops,
+            common = v0.stateCommon,
+            announced = asked.announced <> v0.stateAnnounced,
+            flyingHere = v0.summary.flying,
+            limited = v0.limitedPeer,
             locating = True,
             bodies = asked.bodies <> queuedBlocks,
             compacts =
