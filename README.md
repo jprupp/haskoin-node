@@ -527,10 +527,15 @@ parents <- chainGetParents node.chain height top
 synced <- chainIsSynced node.chain
 ```
 
-`chainGetSplitBlock` gives `Nothing` only when the database lacks an
-ancestor of one of the two nodes, which a database that only the node writes
-never does. `chainRunHeaders` runs the header functions of haskoin-core, such
-as `getAncestor`, against the database of the chain.
+`chainGetSplitBlock` gives `Nothing` only when the two nodes share no
+block, which two nodes of one database never do. It and `chainGetAncestor`
+raise an error when the database lacks an ancestor of a node: the node
+writes a header only with its parent and deletes none while it runs, so for
+a node of its own database this means the database is corrupt. A program
+that holds a node from elsewhere, which the database may not have, calls
+`chainGetAncestorEither`, which answers `Left` instead. `chainRunHeaders`
+runs the header functions of haskoin-core, such as `getAncestor`, against
+the database of the chain.
 
 ### Invalid blocks and the tips of the chain
 
@@ -832,7 +837,7 @@ an allocation area of 16 MB for each capability).
 | Models of peers | `Judgement`, `Punishment`, `judgementText`, `expectsReject`, `Grants`, `grants`, `grantsFor`, `Permission`, `Permissions` |
 | Blocks         | `blockMutation`, `BlockMutation`, `witnessCheck`, `WitnessCheck`, `segWitHeight` |
 | Peer manager   | `PeerMgr`, `OnlinePeer`, `PeerState`, `Stage`, `DisconnectReason`, `getPeers`, `getOnlinePeer`, `peerMgrBan`, `toSockAddr`, `isRoutable` |
-| Chain          | `Chain`, `ChainEvent`, `chainGetBest`, `chainGetBlock`, `chainGetAncestor`, `chainGetParents`, `chainGetSplitBlock`, `chainBlockMain`, `chainIsSynced`, `chainHasHeaders`, `chainRunHeaders`, `chainMarkInvalid`, `chainReconsider`, `chainIsInvalid`, `chainTips`, `ChainTip`, `chainNewTip`, `chainActiveTip`, `chainFinalized` |
+| Chain          | `Chain`, `ChainEvent`, `chainGetBest`, `chainGetBlock`, `chainGetAncestor`, `chainGetAncestorEither`, `chainGetParents`, `chainGetSplitBlock`, `chainBlockMain`, `chainIsSynced`, `chainHasHeaders`, `chainRunHeaders`, `chainMarkInvalid`, `chainReconsider`, `chainIsInvalid`, `chainTips`, `ChainTip`, `chainNewTip`, `chainActiveTip`, `chainFinalized` |
 | Logging        | `Logger`, `LogLevel`, `withLogger`, `withSource`, `logDebug` ... `logError`  |
 
 The lower-level functions that feed messages to the peer manager and the chain

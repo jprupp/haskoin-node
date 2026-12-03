@@ -5,8 +5,9 @@ module Haskoin.Node.ChainSpec (spec) where
 
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (evaluate)
+import Control.Exception (ErrorCall (..), evaluate)
 import Control.Monad (forM, forM_, forever, replicateM_, void)
+import Data.List (isInfixOf)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
@@ -564,6 +565,22 @@ chainSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
         Just n5 <- chainGetBlock ct.chain (hashAt 5)
         split <- chainGetSplitBlock ct.chain n5 tip
         nodeHash <$> split `shouldBe` Just (hashAt 5)
+
+      it "names the missing block of a node that the store lacks the ancestors of" $ slow $ \ct -> do
+        _ <- syncPeer ct "a" short
+        tip <- chainGetBest ct.chain
+        -- the node of header 101, whose skip block (at height 64) and
+        -- parent the store, which has 20 headers, lacks; the walk down to
+        -- height 10 takes the skip block first
+        let stray = tip {header = main !! 100, height = 101, skip = hashAt 64}
+            missing = show (hashAt 64)
+        chainGetAncestorEither ct.chain 102 stray `shouldReturn` Right Nothing
+        fmap (fmap nodeHash) <$> chainGetAncestorEither ct.chain 10 tip `shouldReturn` Right (Just (hashAt 10))
+        chainGetAncestorEither ct.chain 10 stray >>= \case
+          Left e -> e `shouldContain` missing
+          Right a -> expectationFailure ("an answer from a store without the block: " <> show (nodeHash <$> a))
+        (chainGetAncestor ct.chain 10 stray >>= evaluate)
+          `shouldThrow` (\(ErrorCall e) -> missing `isInfixOf` e)
 
 -- | The rules of the reference nodes for a headers sync: the low-work sync
 -- of Bitcoin Core, the scores of Bitcoin Cash Node, the blocks that the

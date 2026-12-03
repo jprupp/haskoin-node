@@ -202,8 +202,12 @@ directly.
   `Remote m` and write `predict facts msg m`, `modelSetup m` and
   `modelConnection m`. `remoteSetup` and `remoteConnection` are renamed so.
 - `chainGetSplitBlock` gives `IO (Maybe BlockNode)`: `Nothing` when the
-  database lacks an ancestor of one of the nodes, where haskoin-core 3
-  stopped the program. A database that only the node writes never does.
+  two nodes share no block, which two nodes of one database never do. When
+  the database lacks an ancestor of one of them it raises the error of
+  `getAncestor`, as haskoin-core 3 did, and so does `chainGetAncestor`.
+- `chainGetAncestorEither`, for a node that the database may not hold the
+  ancestors of: `Left`, naming the missing block, where `chainGetAncestor`
+  raises.
 - When the database lacks an ancestor of the block that a request for
   headers starts from, the block locator cannot be built: the error is
   logged, and the peer is let go as one that sent bad headers, where the

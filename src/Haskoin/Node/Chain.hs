@@ -105,6 +105,7 @@ module Haskoin.Node.Chain
     chainGetBlock,
     chainGetBest,
     chainGetAncestor,
+    chainGetAncestorEither,
     chainGetParents,
     chainGetSplitBlock,
     chainPeerConnected,
@@ -1128,9 +1129,27 @@ chainGetBest ch = withDB ch getBestBlockHeader
 
 -- | Get ancestor of t'BlockNode' at 'BlockHeight' from chain process. Returns
 -- 'Nothing' if the height is above that of the node.
+--
+-- Raises the error of 'getAncestor' when the store lacks a block on the way
+-- down. The chain process writes headers only with their parents, in one
+-- batch, and deletes none while it runs, so for a node that it stored this
+-- means a corrupt database, and the chain process itself stops on it, as
+-- Bitcoin Core stops on a corrupt block index: no answer it gave from such a
+-- store could be trusted. A caller that holds a node from elsewhere, which
+-- the store may not have (one kept from before the headers were synced
+-- again, say), uses 'chainGetAncestorEither' instead.
 chainGetAncestor ::
   Chain -> BlockHeight -> BlockNode -> IO (Maybe BlockNode)
 chainGetAncestor ch h bn = withDB ch (getAncestor h bn)
+
+-- | 'chainGetAncestor' for a node that the store may not hold the ancestors
+-- of: 'Left', naming the missing block, when the store lacks a block on the
+-- way down, and 'Right' 'Nothing' when the height is above that of the
+-- node. It never raises, so a thread that answers outside requests can
+-- refuse one such request and go on.
+chainGetAncestorEither ::
+  Chain -> BlockHeight -> BlockNode -> IO (Either String (Maybe BlockNode))
+chainGetAncestorEither ch h bn = withDB ch (getAncestorEither h bn)
 
 -- | Get parents of t'BlockNode' starting at 'BlockHeight' from chain process.
 -- The result is in ascending order, from the block at the given height up to
@@ -1147,8 +1166,9 @@ chainGetParents ch height = go []
             Just p -> go (p : acc) p
 
 -- | Get last common block from chain process: the most recent block that is an
--- ancestor of both nodes. 'Nothing' when the store lacks an ancestor of one of
--- them, which a store that only the chain process writes never does.
+-- ancestor of both nodes. 'Nothing' when the two share no block, which two
+-- nodes of one store never do. When the store lacks an ancestor of one of
+-- them it raises the error of 'getAncestor', as 'chainGetAncestor' does.
 chainGetSplitBlock ::
   Chain -> BlockNode -> BlockNode -> IO (Maybe BlockNode)
 chainGetSplitBlock ch l r = withDB ch (splitPoint l r)
