@@ -21,8 +21,8 @@ import Test.Hspec
 spec :: Spec
 spec = describe "Haskoin.Node.Peer.Remote block download" $
   forM_ [btcRegTest, bchRegTest] $ \net ->
-    forM_ [(True, "opened by this node"), (False, "opened by the peer")] $ \(weOpened, how) ->
-      it (unwords ["judges the messages after the announcement of a block below the best header on", net.name <> ",", how]) $
+    forM_ [(True, "(opened by this node)"), (False, "(opened by the peer)")] $ \(weOpened, how) ->
+      it (unwords ["judges the messages after the announcement of a block below the best header on", net.name, how]) $
         withTestDB $ \db -> withTestLogger $ \logger -> withPublisher $ \pub ->
           withChain (ChainConfig db Nothing net pub 600 logger) $ \chain -> do
             t <- subtract 100000 <$> nowTimestamp
