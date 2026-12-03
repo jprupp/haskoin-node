@@ -127,6 +127,8 @@ module Haskoin.Node.Driver
 where
 
 import Control.Concurrent.STM
+import Control.DeepSeq (rnf)
+import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, unless, void, when)
 import Data.Bits (complement, (.&.), (.|.))
 import Data.ByteString (ByteString)
@@ -140,7 +142,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Time.Clock.POSIX (POSIXTime)
 import Data.Word (Word64)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
@@ -192,7 +194,10 @@ data Backend = Backend
     -- | the addresses to give a peer that asks for some: the address book
     -- of the node, behind this one function
     addresses :: IO [NetworkAddressV2],
-    shared :: !Shared
+    shared :: !Shared,
+    -- | the time that the steps see, which the timers of the machines run
+    -- on: @getPOSIXTime@ in a node, a clock that a test moves to fire them
+    clock :: IO POSIXTime
   }
 
 -- | What the connections know of each other: for each, by its number, what
@@ -1003,7 +1008,7 @@ gatherDirect b = gatherWith (direct b) b
 
 gatherWith :: Reads -> Backend -> Application n -> Int -> Wanted -> IO Answers
 gatherWith rd b app key w = do
-  t <- getPOSIXTime
+  t <- b.clock
   -- the best header and the tip are read on every step, from memory
   -- ('Haskoin.Node.Chain.chainGetBest' and the application)
   bestNode <- b.best
@@ -1629,6 +1634,14 @@ stepOn b key m app c input = do
                 _ -> Nothing
           validated env0 {P.fillCompact = \_ _ -> filled} whole (P.Receive received)
       _ -> plain (run env0 (P.Receive received))
+  -- The machine is pure, and its answers lazy: a question that the
+  -- environment cannot answer raises when its answer is first used. The
+  -- state and every output of the step are evaluated here, so that it
+  -- raises in this step, in the thread of this connection, and ends this
+  -- connection only; not in the next step, nor in another connection that
+  -- reads the summary of this one, nor in the peer manager that reads a
+  -- report.
+  evaluate (rnf c')
   let v1 = view c'
       outgoing = concatMap (perform b a (askedFor input <> v0.queued)) effects
       reports =
@@ -1638,10 +1651,12 @@ stepOn b key m app c input = do
           <> extra
           <> heard effects
           <> mapMaybe reported effects
+  evaluate (rnf [x | OutMessage x <- outgoing] `seq` length (show (outgoing, reports, v1.summary.flying)) `seq` ())
   case b.shared of
     Shared v _ _ -> atomically (modifyTVar' v (Map.insert key v1.summary))
   wantedNow <- requests a effects
   let notes = [e.because.reason | e <- effects, P.Ignore <- [e.action]]
+  evaluate (rnf notes `seq` foldr seq () wantedNow `seq` v1.closing `seq` ())
   return (c', Step {out = outgoing, reports, more = wantedNow, done = v1.closing, notes})
   where
     plain (c', effects) = return (c', effects, [])

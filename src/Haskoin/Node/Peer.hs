@@ -104,6 +104,7 @@ module Haskoin.Node.Peer
     getData,
     pingPeer,
     judgeMessage,
+    internalFault,
     Owner,
     newOwner,
     ownerName,
@@ -122,7 +123,21 @@ where
 import Conduit
 import Control.Concurrent.Async (link, race_, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (Exception, bracket_, finally, throwIO)
+import Control.Exception
+  ( ArithException,
+    AssertionFailed,
+    ErrorCall (..),
+    Exception,
+    PatternMatchFail,
+    SomeException,
+    bracket_,
+    displayException,
+    finally,
+    fromException,
+    throwIO,
+  )
+import Control.Concurrent.Async (ExceptionInLinkedThread (..))
+import Control.DeepSeq (rnf)
 import Control.Monad
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
@@ -292,6 +307,10 @@ data PeerMessage
   | -- | news of the rest of the node for the protocol machine of the
     -- connection; dropped by a connection that has none
     Tell !Notice
+  | -- | the model of the peer raised an error while a thread judged a
+    -- message for it, a fault of this node ('internalFault'): the process
+    -- ends with that error
+    Faulted !Text
 
 -- | A t'Peer' handle for a configuration and the mailbox of its process,
 -- with a free lock, no pending messages, the model of the configuration, and
@@ -410,10 +429,53 @@ factsLookups = 64
 
 -- | What the peer would do with a message if it were queued now, after the
 -- messages queued before it, without queuing it.
+--
+-- A model that raises is a fault of this node: the process of the peer is
+-- told to end ('Faulted'), and the message is taken as one that goes
+-- unanswered, so that a request fails at once.
 judgeMessage :: Peer -> Message -> IO Judgement
 judgeMessage p m = do
   f <- p.facts m
-  fst . judge f m <$> readTVarIO p.remote
+  atomically (judged p (judge f m)) >>= \case
+    Just (j, _) -> return j
+    Nothing -> return (Unanswered (P.cite "Haskoin.Node.Peer" 0 "the model of the peer failed"))
+
+-- | A judgement of the model of a peer, with the model after it, both
+-- evaluated in this transaction ('settledRemote'). The model is pure, and
+-- an error in it would otherwise wait in the @remote@ of the peer for the
+-- next thread that reads it, such as the chain or the peer manager, and
+-- stop that one. An error of this node ('internalFault') tells the process
+-- of the peer to end with it ('Faulted') and gives 'Nothing'; any other
+-- exception goes on.
+judged :: Peer -> (Remote -> (Judgement, Remote)) -> STM (Maybe (Judgement, Remote))
+judged p f =
+  ( do
+      (j, r) <- f <$> readTVar p.remote
+      case rnf (judgementText j) `seq` settledRemote r of
+        () -> return (Just (j, r))
+  )
+    `catchSTM` \e -> case internalFault e of
+      Just why -> Faulted why `sendSTM` p.mailbox >> return Nothing
+      Nothing -> throwSTM e
+
+-- | Change the model of a peer, evaluated as in 'judged'.
+remodel :: Peer -> (Remote -> Remote) -> STM ()
+remodel p f = judged p (\r -> (Allowed, f r)) >>= mapM_ (writeTVar p.remote . snd)
+
+-- | The message of an exception that is a fault of this node and not of the
+-- peer or of the network: an @error@, a failed pattern match or assertion,
+-- an arithmetic error, also when a linked thread raised it. It ends the
+-- connection, is logged as an error, and does not count against the peer
+-- ("Haskoin.Node.PeerMgr"). A pure machine that is asked what its
+-- environment does not hold raises such an error.
+internalFault :: SomeException -> Maybe Text
+internalFault e
+  | Just (ExceptionInLinkedThread _ inner) <- fromException e = internalFault inner
+  | Just (x :: ErrorCall) <- fromException e = Just (cs (displayException x))
+  | Just (x :: PatternMatchFail) <- fromException e = Just (cs (displayException x))
+  | Just (x :: AssertionFailed) <- fromException e = Just (cs (displayException x))
+  | Just (x :: ArithException) <- fromException e = Just (cs (displayException x))
+  | otherwise = Nothing
 
 -- | Most messages from one peer that may wait for the node to handle them.
 -- When a peer gets this far ahead, the node stops reading from its socket
@@ -492,7 +554,7 @@ peer cfg@PeerConfig {label, net, pub, logger} p inbox =
         check (n < maxPendingMessages)
         writeTVar p.pending (n + 1)
         case m of
-          MVersion v -> modifyTVar' p.remote (learnVersion v)
+          MVersion v -> remodel p (learnVersion v)
           -- the last request on the peer is no longer owed its pong; this
           -- comes before the pong is published, so a request that reads
           -- @owed@ after it subscribed sees the pong if it still waits
@@ -520,6 +582,7 @@ dispatchMessage PeerConfig {label, logger} _ KillPeer = do
   liftIO $ logDebug logger (label <> " disconnecting")
   return False
 dispatchMessage _ _ (Tell _) = return True
+dispatchMessage _ _ (Faulted why) = liftIO (throwIO (ErrorCall (cs why)))
 
 -- | How a connection is run by the protocol machine of this node.
 data Drive = Drive
@@ -599,6 +662,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
               label <> " not sending cmd " <> cs (show (msgType m)) <> ": " <> judgementText j
             loop s clock
           FromNode (Tell n) -> feed s [InNotice n] >>= mapM_ (`loop` clock)
+          FromNode (Faulted why) -> liftIO (throwIO (ErrorCall (cs why)))
           FromPeer (Good m payload) -> do
             -- the block download runs while it has a sink here
             fetching <- isJust <$> liftIO (readTVarIO d.sink)
@@ -622,7 +686,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
               -- machine sends, as it hears what 'sendMessage' sends: it
               -- judges the later messages by the handshake it saw.
               f <- p.facts m
-              atomically (modifyTVar' p.remote (snd . judge f m))
+              atomically (remodel p (snd . judge f m))
             yield (encodeMessage net m)
           OutPayload cmd bytes -> do
             liftIO $ logDebug logger (label <> " sending cmd " <> cs (show cmd) <> " as stored")
@@ -644,7 +708,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
           check (n < maxPendingMessages)
           writeTVar p.pending (n + 1)
           case m of
-            MVersion v -> modifyTVar' p.remote (learnVersion v) >> return False
+            MVersion v -> remodel p (learnVersion v) >> return False
             MPong (Pong k) -> modifyTVar' p.owed (\o -> if o == Just k then Nothing else o) >> return False
             _
               | d.role /= RoleInbound && forDownload m ->
@@ -877,11 +941,11 @@ sendMessage m p = do
 -- time of the facts to the latest it has seen, so facts read before the
 -- transaction cannot make its clock go back.
 queueMessage :: Facts -> Message -> Peer -> STM Bool
-queueMessage f m p = do
-  (j, r) <- judge f m <$> readTVar p.remote
-  case j of
-    Refused _ _ -> NotSent m j `sendSTM` p.mailbox >> return False
-    _ -> writeTVar p.remote r >> SendMessage m `sendSTM` p.mailbox >> return True
+queueMessage f m p =
+  judged p (judge f m) >>= \case
+    Nothing -> return False
+    Just (j@(Refused _ _), _) -> NotSent m j `sendSTM` p.mailbox >> return False
+    Just (_, r) -> writeTVar p.remote r >> SendMessage m `sendSTM` p.mailbox >> return True
 
 -- | Try to reserve a peer for a long conversation, such as syncing headers
 -- or downloading blocks. Returns 'True' if the peer was free and the owner now

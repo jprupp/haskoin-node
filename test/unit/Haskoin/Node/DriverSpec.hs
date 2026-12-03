@@ -73,7 +73,8 @@ withSession net f =
           application = lagging (memoryApplication mem),
           ownNonce = const (return False),
           addresses = return [],
-          shared = shared
+          shared = shared,
+          clock = getPOSIXTime
         }
     lagging (ApplicationFor g) = ApplicationFor (\m -> (g m) {tip = return (headerHash net.genesisHeader)})
 

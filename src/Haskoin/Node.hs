@@ -175,6 +175,7 @@ import Control.Monad (foldM, when)
 import Data.Bits ((.&.))
 import Data.Functor ((<&>))
 import Data.Time.Clock (NominalDiffTime)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Database.RocksDB (ColumnFamily, DB)
 import Haskoin
 import Haskoin.Network.Protocol qualified as P
@@ -545,7 +546,8 @@ withNode cfg action =
                   -- the peer manager answers these two
                   ownNonce = const (return False),
                   addresses = return [],
-                  shared = shared
+                  shared = shared,
+                  clock = getPOSIXTime
                 }
         }
 

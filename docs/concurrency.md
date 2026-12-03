@@ -47,7 +47,10 @@ Time and randomness are inputs of the transitions, never read inside them.
 Two threads per connection, and a `Peer` handle that other threads use.
 
 - **Writer.** Takes `SendMessage`, `NotSent` and `KillPeer` from the mailbox,
-  in order, and writes. It owns the write side.
+  in order, and writes. It owns the write side. A `Faulted` ends the
+  process with the error that the model of the peer raised in the thread
+  that judged a message: an error of this node, which the peer manager
+  logs as one, ends that connection and no other thread.
 - **Reader.** Reads and checks messages, waits for room in the allowance,
   and publishes each message. It owns the read side.
 - **Closing.** The connection runs in a race against the `closing` flag of
@@ -58,7 +61,7 @@ The state in the handle:
 
 | State | Changed by | How |
 | --- | --- | --- |
-| `remote` (the model) | `sendMessage`; the reader on `version` | one transaction per message: judge and commit |
+| `remote` (the model) | `sendMessage`; the reader on `version` | one transaction per message: judge, evaluate, commit |
 | `pending` (allowance) | up: the reader; down: the router, or the downloader (blocks) | see Allowance |
 | `busy` (reservation) | `reservePeer`, `releasePeer` | one transaction each, rules in `Haskoin.Node.Peer.Lock` |
 | `closing` | `killPeer`; the process as it ends | a flag that only goes from `False` to `True` |

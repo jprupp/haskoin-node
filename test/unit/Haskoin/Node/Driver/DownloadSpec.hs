@@ -151,7 +151,8 @@ withLocal net f =
                       },
                 ownNonce = const (return False),
                 addresses = return [],
-                shared = shared
+                shared = shared,
+                clock = getPOSIXTime
               }
           fed = feedWith backend
           opened = do

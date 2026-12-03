@@ -276,7 +276,8 @@ plainBackend net chain shared tipRef statusRef =
             },
       ownNonce = const (return False),
       addresses = return [],
-      shared = shared
+      shared = shared,
+      clock = getPOSIXTime
     }
 
 -- | The application of a backend, for the machine of its network.
@@ -378,7 +379,8 @@ withCounted net f =
                 application = atBest chain (memoryApplication mem),
                 ownNonce = const (return False),
                 addresses = return [],
-                shared = shared
+                shared = shared,
+                clock = getPOSIXTime
               }
       f chain counts (feedWith backend) (openSession backend RoleInbound AddrIPv4 False (floor (now * 1000000)) 1)
   where

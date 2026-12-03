@@ -86,6 +86,7 @@ connectPeer ct label = do
 
 describeMessage :: PeerMessage -> String
 describeMessage (Tell _) = "news for the protocol machine"
+describeMessage (Faulted _) = "an error of the model of the peer"
 describeMessage KillPeer = "disconnection"
 describeMessage (SendMessage m) = show (commandToString (msgType m))
 describeMessage (NotSent m _) = "refused " <> show (commandToString (msgType m))

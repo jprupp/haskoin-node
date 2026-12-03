@@ -60,7 +60,8 @@ check net change =
                 application = atBest (memoryApplication mem),
                 ownNonce = const (return False),
                 addresses = return [],
-                shared = shared
+                shared = shared,
+                clock = getPOSIXTime
               }
           atBest (ApplicationFor g) =
             ApplicationFor (\m -> (g m) {tip = headerHash . (.header) <$> chainGetBest chain})

@@ -690,6 +690,10 @@ peerDied mgr a e = do
   case gone of
     Nothing -> logError mgr.config.logger "Unknown peer process stopped"
     Just (o, outcome) -> do
+      -- an error of this node, which an operator must see
+      forM_ (internalFault =<< e) $ \why ->
+        logError mgr.config.logger $
+          "Connection to peer " <> o.mailbox.label <> " ended by an error of this node: " <> why
       logDebug mgr.config.logger $
         "Connection to peer "
           <> o.mailbox.label
@@ -706,6 +710,11 @@ peerDied mgr a e = do
 -- A peer process only stops without an exception when told to disconnect. If
 -- the peer manager did not do that, another process did, such as the chain
 -- after invalid headers, so the address waits as after a failure.
+--
+-- An error of this node ('internalFault'), such as a question that the
+-- environment of a protocol machine cannot answer, ends the connection as a
+-- normal disconnection: the peer did nothing wrong, and its address is
+-- neither counted as failing nor kept away as one that misbehaved.
 connectionOutcome :: PeerState -> Maybe SomeException -> Outcome
 connectionOutcome st e =
   case (st.stage, peerException =<< e) of
@@ -720,7 +729,9 @@ connectionOutcome st e =
       | st.announced -> Disconnected
       | otherwise -> Failed
     (_, Just _) -> Misbehaved
-    (_, Nothing) -> Failed
+    (_, Nothing)
+      | isJust (internalFault =<< e) -> Disconnected
+      | otherwise -> Failed
   where
     peerException x =
       fromException x

@@ -114,6 +114,7 @@ module Haskoin.Node.Peer.Remote
     learnVersion,
     learnedVersion,
     remoteClock,
+    settledRemote,
 
     -- * Judging messages
     Facts (..),
@@ -134,6 +135,7 @@ module Haskoin.Node.Peer.Remote
   )
 where
 
+import Control.DeepSeq (rnf)
 import Data.Bits ((.&.))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -288,6 +290,13 @@ modelConnection r = r.connection
 -- since. Every judgement takes the later of this and the time of its facts.
 remoteClock :: Remote -> P.Micros
 remoteClock (Remote r) = r.clock
+
+-- | The model evaluated whole, but for the messages it keeps to replay: a
+-- question that its environment cannot answer raises here, in the thread
+-- that judged the message, and not later in whichever thread reads the
+-- model next.
+settledRemote :: Remote -> ()
+settledRemote (Remote r) = rnf r.connection `seq` r.clock `seq` ()
 
 -- | The version message of the node, once 'learnVersion' has seen it.
 learnedVersion :: Remote -> Maybe Version

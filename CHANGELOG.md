@@ -365,6 +365,9 @@ directly.
   those of the best header and of its parent, which the model of the peer
   puts in its own `getheaders` (`genesisFacts` for a node with the genesis
   block alone); a peer reads them again only when the best header changes.
+  `Backend` of `Haskoin.Node.Driver` has a `clock`, the time that the steps
+  see (`getPOSIXTime` in the node), so that a test can move it past the
+  timers of the machines.
   `unprotected` and `expired` of `Haskoin.Node.Driver`, for tests, drive
   the chain-sync check of an outbound peer, which the node turns off, to
   show that the driver gives it the old tip, its parent and its locator.
@@ -395,6 +398,23 @@ directly.
   Bitcoin Cash always and on Bitcoin when the block last announced was not
   the best header: it takes every block to be on the chain of the best
   header of this node.
+- **An error of this node in a connection ends that connection only, and is
+  logged as an error.** A step of a protocol machine that raised, such as
+  one whose environment lacked what it asked, could leave the error in the
+  state or the summary of its connection, for the next step or another
+  connection to meet, and the model of the peer could leave one for the
+  next thread that sent to that peer, the chain or the peer manager among
+  them. A step is now evaluated whole in the thread of its connection
+  (`advance`), and a judgement of the model in the transaction that makes
+  it; an error of the model tells the process of the peer to end
+  (`Faulted` of `PeerMessage`). The peer manager logged the end of such a
+  connection at the debug level and counted it as a failed connection,
+  which delays the next try of the address: it now logs it at the error
+  level with its message, and counts it as a normal disconnection
+  (`internalFault` of `Haskoin.Node.Peer` says which exceptions are errors
+  of this node). `Haskoin.Node.Driver.UnforeseenSpec` runs random inputs
+  on both networks and both directions through the driver, and asserts that
+  no step raises.
 - Haddock: no ambiguous name, no link to a name or page that does not
   exist, and the example of the module header of `Haskoin.Node` sets every
   field of `NodeConfig`. The README example of inbound slots imports
