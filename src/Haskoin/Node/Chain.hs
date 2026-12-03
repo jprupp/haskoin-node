@@ -145,6 +145,7 @@ import Data.String.Conversions (cs)
 import Data.Text (Text)
 import Data.Time.Clock
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
+import Data.Word (Word64)
 import Database.RocksDB (ColumnFamily, DB)
 import Haskoin
 import Haskoin.Node.Chain.Database
@@ -255,7 +256,17 @@ data Chain = Chain
     -- | syncing state
     state :: !(TVar ChainState),
     -- | reserves the peer that headers are requested from
-    owner :: !Owner
+    owner :: !Owner,
+    -- | the best header, as last stored: 'chainGetBest' reads it here and
+    -- not in the database, as each connection does on every step (see
+    -- 'Haskoin.Node.Driver'). The chain process writes it when it publishes
+    -- a 'ChainBestBlock' ('chainEvent'), right after it stored it; a run of
+    -- 'chainRunHeaders' reads it again from the database.
+    best :: !(TVar BlockNode),
+    -- | how many times the chain process wrote 'best': a run of
+    -- 'chainRunHeaders' does not put back a best header that it read before
+    -- the chain process stored a newer one
+    bestWrites :: !(TVar Word64)
   }
 
 instance Eq Chain where
@@ -292,9 +303,21 @@ withDB ch = runHeaders (configDB ch.config)
 -- | Run header functions of haskoin-core, such as 'getAncestor' or
 -- 'blockLocator', against the headers of a chain. The functions that start
 -- with @chain@ cover the common queries; this is for the rest.
+--
+-- The functions may write, as 'connectBlocks' does, and so the best header
+-- that 'chainGetBest' keeps in memory is read again from the database after
+-- the run: one read more. It is not put back if the chain process stored a
+-- best header in the meantime, which is then the newer one.
 chainRunHeaders ::
   Chain -> (forall n. (BlockHeaders n) => n a) -> IO a
-chainRunHeaders = withDB
+chainRunHeaders ch act = do
+  before <- readTVarIO ch.bestWrites
+  r <- withDB ch act
+  stored <- withDB ch getBestBlockHeader
+  atomically $ do
+    now <- readTVar ch.bestWrites
+    when (now == before) $ writeTVar ch.best stored
+  return r
 
 -- | Start the chain process and pass its handle to the given action. The process
 -- is stopped when the action returns, and its exceptions are re-thrown in the
@@ -309,6 +332,8 @@ withChain cfg action = do
   (inbox, mailbox) <- newMailbox
   now <- getCurrentTime
   initChainDB cfg.net (configDB cfg)
+  bestVar <- runHeaders (configDB cfg) getBestBlockHeader >>= newTVarIO
+  writes <- newTVarIO 0
   marked <- getMarks (configDB cfg)
   -- a mark is put only on a header that the store has, and the two are
   -- deleted together ('purgeChainDB')
@@ -329,7 +354,7 @@ withChain cfg action = do
           started = now
         }
   owner <- newOwner "Chain"
-  let ch = Chain {config = cfg, mailbox = mailbox, state = st, owner = owner}
+  let ch = Chain {config = cfg, mailbox = mailbox, state = st, owner = owner, best = bestVar, bestWrites = writes}
   withAsync (labelled "chain" (withClock cfg.timeout mailbox (run ch inbox))) $ \a ->
     link a >> action ch
   where
@@ -339,11 +364,17 @@ withChain cfg action = do
         logDebug cfg.logger "Awaiting event..."
         receive inbox >>= chainMessage ch
 
--- | Log and publish a chain event.
+-- | Log and publish a chain event. A 'ChainBestBlock' is published by the
+-- chain process right after it stored the best header, and by nothing else:
+-- the copy in memory that 'chainGetBest' reads is written here, so that no
+-- way of storing a best header can forget it.
 chainEvent :: Chain -> ChainEvent -> IO ()
 chainEvent ch e = do
   case e of
-    ChainBestBlock b ->
+    ChainBestBlock b -> do
+      atomically $ do
+        writeTVar ch.best b
+        modifyTVar' ch.bestWrites (+ 1)
       logInfo
         ch.config.logger
         ("Best block header at height " <> cs (show b.height))
@@ -1156,9 +1187,10 @@ chainFinalized ch = (.finalized) <$> readTVarIO ch.state
 chainGetBlock :: Chain -> BlockHash -> IO (Maybe BlockNode)
 chainGetBlock ch bh = withDB ch (getBlockHeader bh)
 
--- | Get best block header from chain process.
+-- | The best block header, as the chain process last stored it: a read of
+-- memory, not of the database (see the field @best@ of t'Chain').
 chainGetBest :: Chain -> IO BlockNode
-chainGetBest ch = withDB ch getBestBlockHeader
+chainGetBest ch = readTVarIO ch.best
 
 -- | Get ancestor of t'BlockNode' at 'BlockHeight' from chain process. Returns
 -- 'Nothing' if the height is above that of the node.
