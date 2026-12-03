@@ -1008,7 +1008,10 @@ stepOn b key m app c input = do
           P.CompactMissing [] -> Just <$> app.complete cb []
           _ -> return Nothing
         (env1, keep) <- withHeaders env0 [cb.header] (P.Receive received)
-        let env2 = env1 {P.initCompact = const rebuilt, P.fillCompact = \_ _ -> fromMaybe P.CompactInvalid filled}
+        let env2 = env1 {P.initCompact = const rebuilt, P.fillCompact = \_ _ -> fromMaybe unfilled filled}
+            -- the machine fills a compact block of this message only when
+            -- it was rebuilt with nothing missing, which 'filled' holds
+            unfilled = error "stepOn: fillCompact of a compact block that lacks transactions"
             whole = case (rebuilt, filled) of
               (P.CompactComplete blk, _) -> Just blk
               (_, Just (P.CompactComplete blk)) -> Just blk
