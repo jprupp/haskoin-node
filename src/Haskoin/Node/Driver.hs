@@ -934,10 +934,13 @@ wantedFor = \case
                   fresh = (,map headerHash headers) <$> listToMaybe prevs,
                   tops = lastOne
                 }
+    -- The block of a @block@ message is not a best block of the peer: the
+    -- machines, as their nodes, do not count it as one (no
+    -- @UpdateBlockAvailability@), and so the block download does not
+    -- start from it.
     MBlock b ->
       nothingWanted
         { lookups = [headerHash b.header, b.header.prev],
-          tops = [headerHash b.header],
           announced = [headerHash b.header]
         }
     MCompactBlock cb ->
@@ -1315,6 +1318,11 @@ ancestorsFor rd tipNode known ranged others info w = do
       servedLast = [headerHash bn.header | bn <- take 1 (reverse ranged)]
       storedTops = [Stored n | h <- nub (w.tops <> servedLast <> w.announced), Just n <- [nodeOf h]]
       tops = storedTops <> maybeToList freshTop
+      -- the blocks that may be the best block of the peer, which the block
+      -- download starts from: not the blocks queued for announcement, nor
+      -- that of a @block@ message, which the machines do not count as
+      -- blocks of the peer (no @UpdateBlockAvailability@)
+      bestTops = [Stored n | h <- nub (w.tops <> servedLast), Just n <- [nodeOf h]] <> maybeToList freshTop
       tipTop = Stored tipNode
   -- PeerHasHeader, of the blocks queued for announcement and their parents,
   -- and of the block of a @block@ or @cmpctblock@ message and its parent
@@ -1323,7 +1331,7 @@ ancestorsFor rd tipNode known ranged others info w = do
   forM_ candidates $ \c -> when (c.height > 0) (void (upFrom c (c.height - 1) (c.height - 1)))
   forM_ tops $ \top -> forM_ heights $ \n -> when (n < topHeight top) (void (ancTop top n))
   -- the block download, from each block that may be the best of the peer
-  forM_ tops $ \top -> do
+  forM_ bestTops $ \top -> do
     let ahead = case top of
           Stored s -> s.work >= tipNode.work
           Fresh {} -> True

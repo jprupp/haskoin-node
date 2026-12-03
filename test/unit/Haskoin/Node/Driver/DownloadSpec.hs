@@ -92,6 +92,25 @@ spec = describe "Haskoin.Node.Driver block download" $
         _ <- n.feed s2 [InTick, InMessage (MPing (Ping 3)), InTick]
         later <- readIORef n.readCount
         (first > 0, first <= 40, later) `shouldBe` (True, True, 0)
+    -- A store's application has the data of the blocks that a peer sends,
+    -- and its tip stays behind until it takes them, as a store's does while
+    -- it syncs. The step of a @block@ message reads the block and its
+    -- parent, and not the window of the download: the machines do not take
+    -- the block of a @block@ message for a best block of the peer. When
+    -- they did, each step read the 1024 blocks after the tip and asked the
+    -- application for their status, and a store synced ten times slower.
+    it "reads a few headers and statuses for each block that the peer sends" $
+      withLocal net $ \n -> do
+        n.store (take 1100 n.main)
+        n.have (take 1100 n.main)
+        s <- n.connect
+        writeIORef n.readCount 0
+        writeIORef n.statusCount 0
+        let blocks = [MBlock (Block h []) | h <- take 1000 n.main]
+        _ <- foldM (\s' m -> fst <$> n.feed s' [InMessage m]) s blocks
+        reads' <- readIORef n.readCount
+        statuses <- readIORef n.statusCount
+        (reads' <= 8 * 1000, statuses <= 8 * 1000) `shouldBe` (True, True)
   where
     asked out = [BlockHash iv.invHash | OutMessage (MGetData (GetData ivs)) <- out, iv <- ivs]
     heights hs ns = [headerHash (hs !! (k - 1)) | k <- ns :: [Int]]
@@ -112,8 +131,13 @@ data Local = Local
     -- | the connection, after the handshake
     connect :: IO Session,
     feed :: Session -> [In] -> IO (Session, [Outgoing]),
+    -- | the data of blocks, which the application has without taking them
+    -- as its tip
+    have :: [BlockHeader] -> IO (),
     -- | reads of the store: headers and walks to an ancestor
-    readCount :: !(IORef Int)
+    readCount :: !(IORef Int),
+    -- | the statuses of blocks asked of the application
+    statusCount :: !(IORef Int)
   }
 
 withLocal :: Network -> (Local -> IO a) -> IO a
@@ -127,6 +151,7 @@ withLocal net f =
       tipRef <- newIORef genesis
       haveRef <- newIORef (Set.singleton genesis)
       counter <- newIORef (0 :: Int)
+      statuses <- newIORef (0 :: Int)
       shared <- newShared
       now <- getPOSIXTime
       let bump = modifyIORef' counter (+ 1)
@@ -146,6 +171,7 @@ withLocal net f =
                     (nullApplication net)
                       { tip = readIORef tipRef,
                         blockStatus = \h -> do
+                          modifyIORef' statuses (+ 1)
                           have <- readIORef haveRef
                           return (if Set.member h have then P.HaveData else P.HeaderOnly)
                       },
@@ -167,9 +193,11 @@ withLocal net f =
             tipAt = \hs -> do
               modifyIORef' haveRef (Set.union (Set.fromList (map headerHash hs)))
               writeIORef tipRef (maybe genesis headerHash (lastOf hs)),
+            have = modifyIORef' haveRef . Set.union . Set.fromList . map headerHash,
             connect = opened,
             feed = fed,
-            readCount = counter
+            readCount = counter,
+            statusCount = statuses
           }
   where
     lastOf hs = case reverse hs of
