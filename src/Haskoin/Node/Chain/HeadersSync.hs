@@ -224,6 +224,24 @@ compress h =
       nonce = h.nonce
     }
 
+-- | The null header of upstream (@CBlockHeader::SetNull@): every field
+-- zero. What the sync keeps as its last header once it is over, so that
+-- 'presyncTime' is 0 then, as @GetPresyncTime@ is.
+nullHeader :: BlockHeader
+nullHeader =
+  BlockHeader
+    { version = 0,
+      prev = nullHash,
+      merkle = "0000000000000000000000000000000000000000000000000000000000000000",
+      timestamp = 0,
+      bits = 0,
+      nonce = 0
+    }
+
+-- | The null hash of upstream (@uint256::SetNull@).
+nullHash :: BlockHash
+nullHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
 fullHeader :: BlockHash -> CompressedHeader -> BlockHeader
 fullHeader p c =
   BlockHeader
@@ -248,13 +266,16 @@ data HeadersSyncState = HeadersSyncState
     currentChainWork :: !Integer,
     commitments :: !BitQueue,
     maxCommits :: !Word64,
-    -- | 'Nothing' once the sync is over (@SetNull@)
-    lastHeaderReceived :: !(Maybe BlockHeader),
+    -- | the null header once the sync is over (@SetNull@): a header in
+    -- every phase, as upstream keeps it, so that its time and its bits
+    -- need no default
+    lastHeaderReceived :: !BlockHeader,
     currentHeight :: !Int64,
     redownloaded :: !(Seq CompressedHeader),
     redownloadBufferLastHeight :: !Int64,
-    redownloadBufferLastHash :: !(Maybe BlockHash),
-    redownloadBufferFirstPrevHash :: !(Maybe BlockHash),
+    -- | the null hash outside the redownload, as upstream
+    redownloadBufferLastHash :: !BlockHash,
+    redownloadBufferFirstPrevHash :: !BlockHash,
     redownloadChainWork :: !Integer,
     processAllRemainingHeaders :: !Bool,
     downloadState :: !Phase
@@ -299,12 +320,12 @@ newHeadersSync _ p s cs startMtp loc minWork nowMicros
             currentChainWork = cs.work,
             commitments = emptyBits,
             maxCommits = (6 * fromIntegral maxSecondsSinceStart) `div` max 1 p.commitmentPeriod,
-            lastHeaderReceived = Just cs.header,
+            lastHeaderReceived = cs.header,
             currentHeight = fromIntegral cs.height,
             redownloaded = Seq.empty,
             redownloadBufferLastHeight = 0,
-            redownloadBufferLastHash = Nothing,
-            redownloadBufferFirstPrevHash = Nothing,
+            redownloadBufferLastHash = nullHash,
+            redownloadBufferFirstPrevHash = nullHash,
             redownloadChainWork = 0,
             processAllRemainingHeaders = False,
             downloadState = Presync
@@ -319,10 +340,10 @@ finalize :: HeadersSyncState -> HeadersSyncState
 finalize s =
   s
     { commitments = emptyBits,
-      lastHeaderReceived = Nothing,
+      lastHeaderReceived = nullHeader,
       redownloaded = Seq.empty,
-      redownloadBufferLastHash = Nothing,
-      redownloadBufferFirstPrevHash = Nothing,
+      redownloadBufferLastHash = nullHash,
+      redownloadBufferFirstPrevHash = nullHash,
       processAllRemainingHeaders = False,
       currentHeight = 0,
       downloadState = Final
@@ -375,7 +396,7 @@ validateAndStoreHeadersCommitments net hs s0 = case hs of
   [] -> Right s0
   first : _
     | s0.downloadState /= Presync -> Left (AbortNonContinuous, s0)
-    | Just first.prev /= fmap headerHash s0.lastHeaderReceived -> Left (AbortNonContinuous, s0)
+    | first.prev /= headerHash s0.lastHeaderReceived -> Left (AbortNonContinuous, s0)
     | otherwise -> do
         s1 <- go s0 hs
         return $
@@ -384,8 +405,8 @@ validateAndStoreHeadersCommitments net hs s0 = case hs of
               s1
                 { redownloaded = Seq.empty,
                   redownloadBufferLastHeight = fromIntegral s1.start.height,
-                  redownloadBufferFirstPrevHash = Just startHash,
-                  redownloadBufferLastHash = Just startHash,
+                  redownloadBufferFirstPrevHash = startHash,
+                  redownloadBufferLastHash = startHash,
                   redownloadChainWork = s1.start.work,
                   downloadState = Redownload
                 }
@@ -410,13 +431,13 @@ validateAndProcessSingleHeader net current s
         s
           { commitments = commitments',
             currentChainWork = s.currentChainWork + headerWork current,
-            lastHeaderReceived = Just current,
+            lastHeaderReceived = current,
             currentHeight = fromIntegral nextHeight
           }
   where
     -- @int next_height = m_current_height + 1@: 32 bits, as upstream
     nextHeight = fromIntegral (s.currentHeight + 1) :: Int32
-    previousBits = maybe 0 (.bits) s.lastHeaderReceived
+    previousBits = s.lastHeaderReceived.bits
     committed = (fromIntegral nextHeight :: Word64) `mod` s.params.commitmentPeriod == s.seed.offset
     commitments'
       | committed = pushBit (commitmentBit s.seed current) s.commitments
@@ -427,7 +448,7 @@ validateAndProcessSingleHeader net current s
 validateAndStoreRedownloadedHeader :: Network -> BlockHeader -> HeadersSyncState -> Either SyncAbort HeadersSyncState
 validateAndStoreRedownloadedHeader net header s0
   | s0.downloadState /= Redownload = Left AbortNonContinuous
-  | Just header.prev /= s0.redownloadBufferLastHash = Left AbortNonContinuous
+  | header.prev /= s0.redownloadBufferLastHash = Left AbortNonContinuous
   | not (permittedDifficultyTransition net nextHeight previousBits header.bits) = Left AbortDifficulty
   | otherwise = do
       let work = s0.redownloadChainWork + headerWork header
@@ -449,7 +470,7 @@ validateAndStoreRedownloadedHeader net header s0
           { commitments = commitments',
             redownloaded = s1.redownloaded |> compress header,
             redownloadBufferLastHeight = nextHeight,
-            redownloadBufferLastHash = Just (headerHash header)
+            redownloadBufferLastHash = headerHash header
           }
   where
     nextHeight = s0.redownloadBufferLastHeight + 1
@@ -466,11 +487,11 @@ popHeadersReadyForAcceptance s0
   | otherwise = go [] s0
   where
     go acc s = case (Seq.viewl s.redownloaded, s.redownloadBufferFirstPrevHash) of
-      (c :< rest, Just p)
+      (c :< rest, p)
         | fromIntegral (Seq.length s.redownloaded) > s.params.redownloadBufferSize
             || s.processAllRemainingHeaders ->
             let h = fullHeader p c
-             in go (h : acc) s {redownloaded = rest, redownloadBufferFirstPrevHash = Just (headerHash h)}
+             in go (h : acc) s {redownloaded = rest, redownloadBufferFirstPrevHash = headerHash h}
       _ -> (reverse acc, s)
 
 -- | The locator of the next @getheaders@ (@NextHeadersRequestLocator@): from
@@ -480,8 +501,8 @@ popHeadersReadyForAcceptance s0
 nextHeadersRequestLocator :: HeadersSyncState -> [BlockHash]
 nextHeadersRequestLocator s = case s.downloadState of
   Final -> []
-  Presync -> maybe [] (\h -> headerHash h : s.startLocator) s.lastHeaderReceived
-  Redownload -> maybe [] (: s.startLocator) s.redownloadBufferLastHash
+  Presync -> headerHash s.lastHeaderReceived : s.startLocator
+  Redownload -> s.redownloadBufferLastHash : s.startLocator
 
 -- | The bit of a header: the lowest bit of its salted hash
 -- (@m_hasher(hash) & 1@, SipHash-2-4 of the 32 bytes of the hash).
@@ -499,7 +520,7 @@ presyncHeight s = s.currentHeight
 -- | The time of the last header of the presync (@GetPresyncTime@); 0 once
 -- over.
 presyncTime :: HeadersSyncState -> Timestamp
-presyncTime s = maybe 0 (.timestamp) s.lastHeaderReceived
+presyncTime s = s.lastHeaderReceived.timestamp
 
 -- | The work of the chain seen in the presync (@GetPresyncWork@).
 presyncWork :: HeadersSyncState -> Integer
