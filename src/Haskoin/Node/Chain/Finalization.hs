@@ -115,6 +115,8 @@ findBlockToFinalize p now started final candidates
     go [] = Nothing
     go ((c, t) : rest)
       | Just c == final = Nothing
+      -- no time: as a header loaded from disk, whose received time is 0
+      -- in Bitcoin Cash Node (@GetHeaderReceivedTime@), so old enough
       | maybe True (\r -> now >= p.finalizationDelay `addUTCTime` r) t = Just c
       | otherwise = go rest
 
@@ -167,6 +169,7 @@ walkToFinalize p now started final ancestor parent receivedAt tip
     go (Just c)
       | Just c == final = return Nothing
       | otherwise =
+          -- no time is old enough, as in 'findBlockToFinalize'
           receivedAt c >>= \t ->
             if maybe True (\r -> now >= p.finalizationDelay `addUTCTime` r) t
               then return (Just c)
