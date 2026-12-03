@@ -124,9 +124,9 @@ where
 
 import Control.Concurrent.STM
 import Control.Monad (forM, when)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Bits (complement, (.&.), (.|.))
 import Data.ByteString (ByteString)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
@@ -213,7 +213,7 @@ data Summary = Summary
     -- | blocks asked of the peer whose headers were validated
     validated :: !Int
   }
-  deriving stock (Eq, Show)
+  deriving stock (Eq)
 
 -- | No connection yet.
 newShared :: IO Shared
@@ -281,17 +281,17 @@ direct :: Backend -> Reads
 direct b =
   Reads
     { node = b.header,
-      onChain = \bn tipNode -> placed bn tipNode (\_ -> (== Just bn) <$> b.ancestor bn.height tipNode),
+      onChain = \bn tipNode -> placed bn tipNode ((== Just bn) <$> b.ancestor bn.height tipNode),
       locatorOf = b.locator
     }
 
 -- | Where a block is against a tip, by height first: only a block below the
 -- tip needs the walk, given as the last argument.
-placed :: BlockNode -> BlockNode -> (() -> IO Bool) -> IO Bool
+placed :: BlockNode -> BlockNode -> IO Bool -> IO Bool
 placed bn tipNode walk
   | bn.height > tipNode.height = return False
   | bn.height == tipNode.height = return (headerHash bn.header == headerHash tipNode.header)
-  | otherwise = walk ()
+  | otherwise = walk
 
 -- | The reads of the backend, through the memo that the connections share.
 memoised :: Backend -> Reads
@@ -306,7 +306,7 @@ memoised b =
               Just bn -> do
                 keep $ \m -> m {memoNodes = bounded maxNodes h bn m.memoNodes}
                 return (Just bn),
-      onChain = \bn tipNode -> placed bn tipNode $ \_ -> do
+      onChain = \bn tipNode -> placed bn tipNode $ do
         let h = headerHash bn.header
             t = headerHash tipNode.header
         lookFor (\m -> if m.memoTip == t then Map.lookup h m.memoOnTip else Nothing) >>= \case
