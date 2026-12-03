@@ -420,6 +420,8 @@ instance Eq OnlinePeer where
   (==) = (==) `on` (.mailbox)
 
 instance Ord OnlinePeer where
+  -- a peer not yet pinged sorts as one of a minute, behind every peer of
+  -- a sane link: an order of preference, where no answer is wrong
   compare = compare `on` \o -> fromMaybe 60 (median o.state.pings)
 
 -- | Version message sent by the peer, if received.
@@ -775,6 +777,8 @@ getNewPeer mgr = do
       let peers =
             [ AO.Peer
                 { address = s,
+                  -- an outbound peer that the node did not choose was
+                  -- configured: @ConnectionType::MANUAL@ by definition
                   connectionType = maybe AO.Manual id o.chosen,
                   successfullyConnected = isOnline o.state,
                   disconnecting = False
@@ -1067,8 +1071,10 @@ peerReport mgr p r = do
         Just (_, n) -> GotPong now n
         Nothing -> Measured (fromIntegral rtt / 1000000)
     HeardAddresses as False -> do
-      source <- maybe (SockAddrUnix "") (.address) <$> getOnlinePeer mgr p
-      (bookManager mgr).learn source as
+      -- the addresses of a peer that is gone are dropped, as a node reads
+      -- an @addr@ only from a connected peer; they were learnt with an
+      -- empty Unix socket for source, which the book takes for loopback
+      getOnlinePeer mgr p >>= mapM_ (\o -> (bookManager mgr).learn o.address as)
     HeardAddresses as True ->
       forM_ (filter routable as) (relayAddress mgr p)
     SentBlock -> touch (\o -> o {lastBlock = Just now})
@@ -1162,7 +1168,10 @@ evictionCandidate key shunned o =
       lastBlockTime = maybe 0 (floor . utcTimeToPOSIXSeconds) o.lastBlock,
       lastTxTime = maybe 0 (floor . utcTimeToPOSIXSeconds) o.lastTx,
       relevantServices = maybe False full (stageVersion o.state),
-      relayTxs = maybe True (.relay) (stageVersion o.state),
+      -- before its version a peer relays nothing: @m_relays_txs{false}@
+      -- of Bitcoin Core's @CNode@, @fRelayTxes{false}@ of Bitcoin Cash
+      -- Node's; it was 'True', which protected a peer in its handshake
+      relayTxs = maybe False (.relay) (stageVersion o.state),
       bloomFilter = False,
       keyedNetGroup = keyedGroup key (netGroup o.address),
       preferEvict = maybe False (`Set.member` shunned) (hostKey o.address),
