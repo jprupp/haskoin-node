@@ -16,4 +16,4 @@ extra-deps:
   # stands in for it, and must become the Hackage release, haskoin-core-4.0.0,
   # before haskoin-node is released.
   - github: jprupp/haskoin-core
-    commit: cce0c3f9a5ddacc7e14b4517517485d02537dfcc
+    commit: 65a8944bbe8b162b6b030056bdfc47a64c768222
