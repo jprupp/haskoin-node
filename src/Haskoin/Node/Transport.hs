@@ -121,9 +121,12 @@ v2Connection net role onlyV1 open session = open $ \raw -> do
                 Right (t', o) -> do
                   writeTVar st t'
                   unless (B.null o.send) $ writeTQueue out o.send
-                Left _ -> return ()
-            -- the node framed it: it parses
-            Left _ -> return ()
+                -- a message that the transport cannot carry (a command it
+                -- has no room for, contents past three bytes of length)
+                -- closes the connection; it was dropped without a word
+                Left e -> throwSTM (TransportFailure e)
+            -- the node framed it, so it parses
+            Left e -> error ("v2Connection: the node framed a message that does not parse: " <> e)
           sent st out rest
         Nothing ->
           await >>= \case
