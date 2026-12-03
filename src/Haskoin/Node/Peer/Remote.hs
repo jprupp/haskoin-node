@@ -251,7 +251,12 @@ newRemoteOf weOpened net perms addrNet local opened seed =
     setupFor :: P.Machine n -> P.Permissions n -> P.Setup n
     setupFor _ ps =
       P.Setup
-        { connectionType = if weOpened then P.Inbound else P.Manual,
+        { -- Never an outbound type: both machines check the chain of an
+          -- outbound peer (@ConsiderEviction@) from the parent of a header
+          -- that they keep, which the environment of the model (factsEnv)
+          -- does not hold once the best header has moved. Inbound and
+          -- manual connections are exempt ("Haskoin.Node.Peer.RemoteChainSyncSpec").
+          connectionType = if weOpened then P.Inbound else P.Manual,
           permissions = ps,
           peerNetwork = addrNet,
           peerIsLocal = local,

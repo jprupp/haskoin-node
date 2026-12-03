@@ -123,6 +123,7 @@ test-suite spec
       Haskoin.Node.InvariantSpec
       Haskoin.Node.ListenSpec
       Haskoin.Node.Peer.LockSpec
+      Haskoin.Node.Peer.RemoteChainSyncSpec
       Haskoin.Node.Peer.RemoteSpec
       Haskoin.Node.Peer.RequestSpec
       Haskoin.Node.PeerMgr.AddressesSpec
