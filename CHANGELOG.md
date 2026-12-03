@@ -360,7 +360,10 @@ directly.
   from the few blocks that the step had looked up; and the locator after a
   full `headers` message stopped where those blocks did, on both networks.
   The driver now gives the entries of that locator below the message
-  (`locatorBelow`).
+  (`locatorBelow`). `Facts` of `Haskoin.Node.Peer.Remote` has `locators`,
+  those of the best header and of its parent, which the model of the peer
+  puts in its own `getheaders` (`genesisFacts` for a node with the genesis
+  block alone); a peer reads them again only when the best header changes.
 
 ### Removed
 - `directory` and `process` from the dependencies of the tests, which used

@@ -128,6 +128,7 @@ import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Function (on)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isJust)
@@ -307,6 +308,7 @@ newPeer cfg mbox = do
   closing <- newTVarIO False
   requestLock <- newTMVarIO ()
   owed <- newTVarIO Nothing
+  located <- newIORef Nothing
   return
     Peer
       { mailbox = mbox,
@@ -315,7 +317,7 @@ newPeer cfg mbox = do
         busy = busy,
         pending = pending,
         remote = remote,
-        facts = gatherFacts cfg,
+        facts = gatherFacts cfg located,
         closing = closing,
         requestLock = requestLock,
         owed = owed,
@@ -327,17 +329,29 @@ newPeer cfg mbox = do
 -- best header, and its headers of the blocks that the message names, up to
 -- 'factsLookups' of them. A block past that, or one that the node does not
 -- know, is taken to be at the tip, which changes no judgement of the
--- protocol.
-gatherFacts :: PeerConfig -> Message -> IO Facts
-gatherFacts cfg m = do
+-- protocol. And the locators of the best header and of its parent, kept
+-- with the hash of the best header in the reference: they are read again,
+-- a walk of the store each, only when the best header changes, and not for
+-- each message sent.
+gatherFacts :: PeerConfig -> IORef (Maybe (BlockHash, Map.Map BlockHash BlockLocator)) -> Message -> IO Facts
+gatherFacts cfg located m = do
   t <- getPOSIXTime
   best <- cfg.bestBlock
   found <- forM (take factsLookups named) $ \h -> fmap (h,) <$> cfg.lookupBlock h
+  let bh = headerHash best.header
+  locs <-
+    readIORef located >>= \case
+      Just (h, ls) | h == bh -> return ls
+      _ -> do
+        ls <- locatorsAt cfg.lookupBlock best
+        writeIORef located (Just (bh, ls))
+        return ls
   return
     Facts
       { now = floor (t * 1000000) :: Int64,
         best = best,
-        known = Map.fromList (catMaybes found)
+        known = Map.fromList (catMaybes found),
+        locators = locs
       }
   where
     named = case m of
@@ -346,6 +360,49 @@ gatherFacts cfg m = do
       MGetBlocks gb -> gb.locator
       _ -> []
     isBlock = (`elem` [InvBlock, InvWitnessBlock, InvMerkleBlock, InvCompactBlock])
+
+-- | The locators of a stored header and of its parent, read through a
+-- lookup of headers ('blockLocator', which follows the skip pointers).
+-- The store has every ancestor of a header that it has; a missing one is a
+-- corrupt store, as for 'Haskoin.Node.Chain.chainLocator'.
+locatorsAt :: (BlockHash -> IO (Maybe BlockNode)) -> BlockNode -> IO (Map.Map BlockHash BlockLocator)
+locatorsAt lookupNode bn = do
+  own <- locatorOf bn
+  up <-
+    if bn.height == 0
+      then return []
+      else
+        lookupNode bn.header.prev >>= \case
+          Just parent -> (\l -> [(bn.header.prev, l)]) <$> locatorOf parent
+          Nothing -> error ("locatorsAt: the store has no parent of block " <> show (headerHash bn.header))
+  return (Map.fromList ((headerHash bn.header, own) : up))
+  where
+    locatorOf n = case blockLocator n of
+      Through f ->
+        f lookupNode >>= \case
+          Right l -> return l
+          Left e -> error ("locatorsAt: " <> e)
+
+-- | Header functions of haskoin-core that read through a lookup, and write
+-- nothing: the judgement of a message only reads.
+newtype Through a = Through ((BlockHash -> IO (Maybe BlockNode)) -> IO a)
+
+instance Functor Through where
+  fmap f (Through g) = Through (fmap f . g)
+
+instance Applicative Through where
+  pure a = Through (\_ -> pure a)
+  Through f <*> Through a = Through (\r -> f r <*> a r)
+
+instance Monad Through where
+  Through a >>= k = Through (\r -> a r >>= \x -> case k x of Through b -> b r)
+
+instance BlockHeaders Through where
+  getBlockHeader h = Through ($ h)
+  getBestBlockHeader = Through (\_ -> throwIO (userError "Through: reads only stored headers"))
+  addBlockHeader _ = Through (\_ -> throwIO (userError "Through: read only"))
+  setBestBlockHeader _ = Through (\_ -> throwIO (userError "Through: read only"))
+  addBlockHeaders _ = Through (\_ -> throwIO (userError "Through: read only"))
 
 -- | Most block headers looked up to judge one message.
 factsLookups :: Int

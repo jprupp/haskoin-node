@@ -120,7 +120,7 @@ plain = nodeNetwork .|. nodeWitness
 bloom = plain .|. nodeBloom
 
 facts :: Network -> Facts
-facts net = Facts {now = 1000000, best = genesisNode net, known = mempty}
+facts net = genesisFacts net 1000000
 
 fresh :: Network -> Grants -> Remote
 fresh net perms = newRemote net perms AddrIPv4 False 0 7

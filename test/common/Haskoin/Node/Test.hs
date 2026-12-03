@@ -473,7 +473,7 @@ testRemote net =
   Model.learnVersion theirs $
     foldl sendOne (Model.newRemote net mempty AddrIPv4 True 0 0) [MVersion ours, MVerAck]
   where
-    facts = Model.Facts {now = 0, best = genesisNode net, known = mempty}
+    facts = Model.genesisFacts net 0
     sendOne r m = snd (Model.judge facts m r)
     zero = NetworkAddress 0 (inetHostAddress 0 0)
     ours = buildVersion net 1 0 zero zero 0
@@ -482,7 +482,7 @@ testRemote net =
 -- | What a test peer knows of the chain when it judges a message: only the
 -- genesis block.
 testFacts :: Network -> Message -> IO Model.Facts
-testFacts net _ = return Model.Facts {now = 0, best = genesisNode net, known = mempty}
+testFacts net _ = return (Model.genesisFacts net 0)
 
 -- | What an application does with a node that follows the headers: fetch
 -- the blocks of the best chain that it lacks from a peer, keep them, and tell the node whenever its tip has moved,

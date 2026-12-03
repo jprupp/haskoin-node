@@ -42,7 +42,7 @@ import Haskoin.Network.Protocol qualified as P
 import Haskoin.Node
 import Haskoin.Node qualified as NC (NodeConfig (..))
 import Haskoin.Node.Application.Memory
-import Haskoin.Node.Peer.Remote (Facts (..), newRemote, predict)
+import Haskoin.Node.Peer.Remote (genesisFacts, newRemote, predict)
 import Haskoin.Node.Peer.Remote qualified as Model (Remote (..))
 import Haskoin.Node.Test
 import Regtest.Podman
@@ -566,7 +566,7 @@ peerTests impl = do
           -- node, which brings the newer handshake messages
           ours = case buildVersion net 0 0 zero zero 0 of
             Version {..} -> Version {version = 70016, ..}
-          facts = Facts {now = 0, best = genesisNode net, known = mempty}
+          facts = genesisFacts net 0
           predicted = case newRemote net mempty AddrIPv4 True 0 0 of
             Model.Remote model -> mapMaybe sent (fst (predict facts (MVersion ours) model))
           sent e = case e.action of

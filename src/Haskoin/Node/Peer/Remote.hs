@@ -109,6 +109,7 @@ module Haskoin.Node.Peer.Remote
 
     -- * Judging messages
     Facts (..),
+    genesisFacts,
     Judgement (..),
     Punishment (..),
     judge,
@@ -311,13 +312,32 @@ learnVersion v (Remote r0) = Remote (learn r0)
           o {BCHN.peerBloomFilters = bloom, BCHN.prune = pruned, BCHN.blocksOnly = blocksOnly}
 
 -- | What this node knows of the chain when it judges a message: the time,
--- its best header, and its headers of the blocks that the message names. A
+-- its best header, its headers of the blocks that the message names, and
+-- the locators of its best header and of the parent of that header. A
 -- time earlier than the 'remoteClock' of the model counts as that clock.
+--
+-- The model takes the tip of the node at the other end to be this node's
+-- best header, and the machine of that node sends a @getheaders@ with the
+-- locator of its tip or of its parent (as for headers that do not connect,
+-- which every @headers@ from this node is to the model). The locator never
+-- leaves the model, but a message holds it whole, so the model must have
+-- it: the machines no longer build one from the few blocks that they know.
 data Facts = Facts
   { now :: !P.Micros,
     best :: !BlockNode,
-    known :: !(Map BlockHash BlockNode)
+    known :: !(Map BlockHash BlockNode),
+    locators :: !(Map BlockHash BlockLocator)
   }
+
+-- | The facts of a node that has only the genesis block, at a time.
+genesisFacts :: Network -> P.Micros -> Facts
+genesisFacts net t =
+  Facts
+    { now = t,
+      best = genesisNode net,
+      known = Map.empty,
+      locators = Map.singleton (headerHash net.genesisHeader) [headerHash net.genesisHeader]
+    }
 
 -- | What the node will do with a message.
 data Judgement
@@ -433,7 +453,15 @@ factsEnv net facts =
   (P.defaultEnv tip (genesisBlock net) facts.now)
     { P.initialBlockDownload = False,
       P.lookupBlock = Just . lookupInfo,
-      P.headerOf = \h -> (.header) <$> Map.lookup h facts.known,
+      -- the best header too: the machine asks for the parent of its best
+      -- header, which this node's best header stands for
+      P.headerOf = \h ->
+        if h == tip.hash
+          then Just facts.best.header
+          else (.header) <$> Map.lookup h facts.known,
+      P.locatorFrom = \h -> case Map.lookup h facts.locators of
+        Just l -> l
+        Nothing -> error ("factsEnv: no locator of block " <> T.unpack (blockHashToHex h) <> " in the facts"),
       P.blockData = const (Just standIn),
       P.blockAtHeight = \n ->
         if n == facts.best.height
@@ -477,8 +505,7 @@ expectsReject net ours = case newRemote net mempty AddrIPv4 False 1 0 of
               (modelConnection r)
               [MVersion ours, MVerAck]
        in any isReject (snd (P.step refusing handshaken (P.Receive (MTx net.genesisTx))))
-    best = genesisNode net
-    facts = Facts {now = 1, best = best, known = Map.empty}
+    facts = genesisFacts net 1
     env :: P.Env n
     env = factsEnv net facts
     isReject :: P.Effect n -> Bool
