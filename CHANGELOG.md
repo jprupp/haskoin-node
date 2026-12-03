@@ -208,6 +208,12 @@ directly.
 - `chainGetAncestorEither`, for a node that the database may not hold the
   ancestors of: `Left`, naming the missing block, where `chainGetAncestor`
   raises.
+- `chainLocator` and `chainGetParents` raise the same error, naming the
+  missing block, when the database lacks an ancestor. `chainLocator` gave
+  an empty locator, which a peer answers with the headers from the genesis
+  block, and `chainGetParents` a list cut short at the gap. The new
+  `chainHeadersStart` is where a first request for headers starts: the
+  parent of the best header, or the genesis block itself.
 - When the database lacks an ancestor of the block that a request for
   headers starts from, the block locator cannot be built: the error is
   logged, and the peer is let go as one that sent bad headers, where the
@@ -417,6 +423,25 @@ directly.
   and which the machine then dropped "while the tip is old" (its tip is the
   genesis block). The regtest test checks that Bitcoin Cash Node sends the
   node no compact block.
+- No silent default where a failure belongs. A database of headers that
+  lacks a header it must have (a marked block, a tip, the parent of a
+  stored header) stops the chain process with an error naming the block,
+  where it gave the genesis block, a shorter list or height 0. A message
+  that the encrypted transport cannot carry closes the connection with
+  `TransportFailure`; it was dropped without a word. The tip of an
+  application whose header the chain lacks is taken as the genesis block
+  by the block download, with a warning. A compact block filled by a
+  `blocktxn` keeps the height it had when it came, where a reorganisation
+  in between made it height 0.
+- An inbound peer whose version has not come counts as relaying no
+  transactions for the eviction, as `m_relays_txs` and `fRelayTxes` start
+  false in both reference nodes; it was protected as a relaying peer.
+- The addresses of a peer that disconnected before they were read are
+  dropped, as the nodes read an `addr` only from a connected peer. They
+  were added with the loopback address for their source.
+- The low-work headers sync keeps its last header in every phase, as
+  Bitcoin Core's `HeadersSyncState` does, null once it is over, so that the
+  bits and time it reads have no default.
 
 ## [2.7.0] - 2026-11-25
 
