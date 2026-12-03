@@ -346,10 +346,15 @@ directly.
   best header and of its parent and the place of each block of the
   connection on the chain: about 80 reads of the database for a tick on a
   chain of 100 headers, some 400 on a public test network, where a store on
-  testnet4 with 8 peers spent half a core on them. The connections now share
-  a memo of what cannot change (the node of a stored header, the locator of
-  a block, whether a block is on the chain of a tip), and `chainGetBest`
-  reads the best header from the memory of the chain process. A tick, a
+  testnet4 with 8 peers spent half a core on them. Each connection now keeps
+  what its last step read of what cannot change (the node of a stored
+  header, the locator of a block, the ancestor of a block at a height,
+  whether a block is on the chain of a tip), and looks in the memos of the
+  others before the store; the memo of a connection is the working set of
+  one step, some 20 kB on an idle connection and some 550 kB with the
+  window of the block download of a peer that is ahead, and goes when the
+  connection closes. `chainGetBest` reads the best header from the memory
+  of the chain process. A tick, a
   ping, an `inv` or a `tx` reads no header while the tip and the best header
   stay, also from a peer that announced the tip; a new best header is read
   once for all the connections. Locators
@@ -389,7 +394,7 @@ directly.
   machines do: for the announcements, the bisection that finds the fork with
   the tip, the window of the download, the direct fetch after new headers
   and the fork of a locator. The ancestors are kept in the memo of the
-  connections by block and height: the window of a peer that is ahead costs
+  connection by block and height: the window of a peer that is ahead costs
   some 34 reads of the store once, and a tick, a ping, an `inv` or a `tx`
   still read none. An ancestor that a machine asks and the driver did not
   gather is an error. The model of the peer (`Haskoin.Node.Peer.Remote`)

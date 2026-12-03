@@ -119,6 +119,7 @@ test-suite spec
       Haskoin.Node.DownloadSpec
       Haskoin.Node.Driver.ChainSyncSpec
       Haskoin.Node.Driver.DownloadSpec
+      Haskoin.Node.Driver.MemoSpec
       Haskoin.Node.Driver.ReadsSpec
       Haskoin.Node.Driver.UnforeseenSpec
       Haskoin.Node.DriverSpec

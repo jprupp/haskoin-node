@@ -183,6 +183,7 @@ sameAnswersSpec =
                           announced = map pick g.announcedAt,
                           flyingHere = [],
                           limited = False,
+                          cashNode = g.locate,
                           bodies = [],
                           compacts = [],
                           txids = [],

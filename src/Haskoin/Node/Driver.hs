@@ -40,10 +40,12 @@
 --
 -- Most of what a step reads is the same from one step to the next: the best
 -- header, the tip, the blocks that the state of the connection names. What
--- of it cannot change is kept in a memo that the connections share
--- (@Memo@), and so a step that names no new block reads no header. The
--- ancestors that the machines ask about are kept there too: the window of
--- the block download of a peer that is ahead is read once ('gather').
+-- of it cannot change is kept for the next step of the connection, in a
+-- memo that the other connections may read too (@Memo@), and so a step that
+-- names no new block reads no header. The ancestors that the machines ask
+-- about are kept there too: the window of the block download of a peer that
+-- is ahead is read once ('gather'). A step keeps only what it read, so the
+-- memo does not grow with the chain.
 --
 -- Listing the questions by hand was chosen over the two ways to avoid it. An
 -- index of every header in memory would answer any question purely, at the
@@ -121,6 +123,7 @@ module Haskoin.Node.Driver
     sameAnswers,
     gather,
     gatherDirect,
+    memoSize,
     unprotected,
     expired,
   )
@@ -203,11 +206,12 @@ data Backend = Backend
 -- | What the connections know of each other: for each, by its number, what
 -- the others count; the transactions that one of them has asked a peer
 -- for, so that the others do not ask for them again; and what they read of
--- the headers of the node, which does not change (@Memo@). Whether the
+-- the headers of the node, which does not change (@Memo@), by connection.
+-- Whether the
 -- block download runs is the sink of the peer manager
 -- ('Haskoin.Node.PeerMgr.peerMgrSetBlockSink'), which a connection reads
 -- before each message (see 'forMachine').
-data Shared = Shared !(TVar (Map Int Summary)) !(TVar (Set TxHash)) !(IORef Memo)
+data Shared = Shared !(TVar (Map Int Summary)) !(TVar (Set TxHash)) !(IORef (Map Int Memo))
 
 -- | What a connection tells the others.
 data Summary = Summary
@@ -226,13 +230,22 @@ data Summary = Summary
 
 -- | No connection yet.
 newShared :: IO Shared
-newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newIORef emptyMemo
+newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newIORef Map.empty
 
--- | What the connections have read of the headers of the node, kept
--- because none of it can change: the node of a stored header, the locator
--- of a block, the ancestor of a block at a height, and whether a block is
--- on the chain that ends at a tip. Each of them is a function of hashes
--- alone. A hash names one header, whose
+-- | For tests: the number of connections that have a memo, and the entries
+-- of all their memos, of every kind (a locator counts as one).
+memoSize :: Shared -> IO (Int, Int)
+memoSize (Shared _ _ r) = do
+  memos <- readIORef r
+  let entries m =
+        Map.size m.memoNodes + Map.size m.memoLocators + Map.size m.memoOnTip + Map.size m.memoAncestors
+  return (Map.size memos, sum (map entries (Map.elems memos)))
+
+-- | What a connection read of the headers of the node in its last step,
+-- kept for its next step, because none of it can change: the node of a
+-- stored header, the locator of a block, the ancestor of a block at a
+-- height, and whether a block is on the chain that ends at a tip. Each of
+-- them is a function of hashes alone. A hash names one header, whose
 -- height, work and ancestors it fixes; so it fixes the locator, and a tip
 -- fixes its chain. What can change is never kept: the best header and the
 -- tip themselves, which are read on every step, and the status of a block
@@ -244,14 +257,22 @@ newShared = Shared <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newIORef 
 -- each block of the state of the connection on the chain: some four
 -- hundred reads of the database for a tick, ten ticks a second for each
 -- peer, on a network where nothing happens. With it, a step reads the
--- store only for what it has not seen: a new block, or a message that
--- names one.
+-- store only for what its last step did not read: a new block, or a
+-- message that names one.
 --
--- Each map is cleared when it is full rather than trimmed: what the steps
--- read is the same few blocks over and over, so the next steps read them
--- again at once, and nothing older is missed. The nodes of the blocks
--- after the fork of a @getheaders@, up to two thousand, are not kept: they
--- would push the rest out.
+-- A step keeps exactly what it read, its working set, and drops the rest
+-- ('memoised'): what a step asks is fixed by the state of its connection,
+-- the tip and the best header, so the next step asks the same unless one of
+-- them moved, and then only the new part is read. The memo of a connection
+-- is therefore as large as what one step reads, whatever the height of the
+-- chain or the time the node has run, and goes with the connection
+-- ('closeSession'). A step that misses in its own memo looks in those of
+-- the other connections before the store, so that a new best header is
+-- read once for all of them. An earlier memo shared by all the connections
+-- and cleared when full kept every block that the tip passed, up to its
+-- bound: tens of megabytes, which a node running for months never gave
+-- back. The nodes of the blocks after the fork of a @getheaders@, up to two
+-- thousand, are not kept: they are read for that message only.
 data Memo = Memo
   { -- | stored headers
     memoNodes :: !(Map BlockHash BlockNode),
@@ -276,14 +297,6 @@ emptyMemo =
     }
   where
     zeroHash = "0000000000000000000000000000000000000000000000000000000000000000"
-
--- | The most entries of each map of a t'Memo'. The ancestors hold the
--- window of the block download of each peer that is ahead, up to 1025
--- heights, whose place against the tip is kept too: room for many peers.
-maxNodes, maxLocators, maxAncestors :: Int
-maxNodes = 65536
-maxLocators = 64
-maxAncestors = 65536
 
 -- | How a step reads the headers: straight from the t'Backend', or through
 -- the memo of the connections ('memoised'). The two give the same answers,
@@ -343,69 +356,76 @@ placed bn tipNode walk
   | bn.height == tipNode.height = return (headerHash bn.header == headerHash tipNode.header)
   | otherwise = walk
 
--- | The reads of the backend, through the memo that the connections share.
-memoised :: Backend -> Reads
-memoised b =
-  Reads
-    { node = \h ->
-        lookFor (Map.lookup h . (.memoNodes)) >>= \case
+-- | The reads of the backend for a step of a connection, through its memo
+-- and those of the others, and the action that ends the step: it keeps
+-- what the step read as the memo of the connection, and drops the rest.
+-- The memos are read once, as the step starts.
+memoised :: Backend -> Int -> IO (Reads, IO ())
+memoised b key = do
+  memos <- readIORef ref
+  next <- newIORef emptyMemo
+  let own = Map.findWithDefault emptyMemo key memos
+      others = Map.elems (Map.delete key memos)
+      -- in what this step read, then in the memo of this connection, and
+      -- then in those of the others
+      known :: (Memo -> Maybe a) -> IO (Maybe a)
+      known f = do
+        now <- readIORef next
+        return $ case f now of
+          Just x -> Just x
+          Nothing -> case f own of
+            Just x -> Just x
+            Nothing -> listToMaybe (mapMaybe f others)
+      keep f = modifyIORef' next f
+      readNode h =
+        known (Map.lookup h . (.memoNodes)) >>= \case
           Just bn -> return (Just bn)
-          Nothing ->
-            b.header h >>= \case
-              Nothing -> return Nothing
-              Just bn -> do
-                keep $ \m -> m {memoNodes = bounded maxNodes h bn m.memoNodes}
-                return (Just bn),
-      onChain = \bn tipNode -> placed bn tipNode $ do
-        let h = headerHash bn.header
-            t = headerHash tipNode.header
-        lookFor (\m -> if m.memoTip == t then Map.lookup h m.memoOnTip else Nothing) >>= \case
-          Just r -> return r
-          Nothing -> do
-            r <- (== Just bn) <$> b.ancestor bn.height tipNode
-            keep $ \m ->
-              if m.memoTip == t
-                then m {memoOnTip = bounded maxNodes h r m.memoOnTip}
-                else m {memoTip = t, memoOnTip = Map.singleton h r}
-            return r,
-      locatorOf = \bn -> do
-        let h = headerHash bn.header
-        lookFor (Map.lookup h . (.memoLocators)) >>= \case
-          Just l -> return l
-          Nothing -> do
-            l <- b.locator bn
-            keep $ \m -> m {memoLocators = bounded maxLocators h l m.memoLocators}
-            return l,
-      ancestorsUp = \bn lo hi -> do
-        let h = headerHash bn.header
-        kept <- lookFor (\m -> mapM (\k -> Map.lookup (h, k) m.memoAncestors) [lo .. hi])
-        case kept of
-          Just ns -> return ns
-          Nothing -> do
-            ns <- walkDown b readNode bn lo hi
-            keep $ \m ->
-              let start = if Map.size m.memoAncestors + length ns > maxAncestors then Map.empty else m.memoAncestors
-               in m {memoAncestors = foldl' (\acc n -> Map.insert (h, n.height) n acc) start ns}
-            return ns
-    }
+          Nothing -> b.header h
+      rd =
+        Reads
+          { node = \h ->
+              readNode h >>= \case
+                Nothing -> return Nothing
+                Just bn -> do
+                  keep $ \m -> m {memoNodes = Map.insert h bn m.memoNodes}
+                  return (Just bn),
+            onChain = \bn tipNode -> placed bn tipNode $ do
+              let h = headerHash bn.header
+                  t = headerHash tipNode.header
+              r <-
+                known (\m -> if m.memoTip == t then Map.lookup h m.memoOnTip else Nothing) >>= \case
+                  Just r -> return r
+                  Nothing -> (== Just bn) <$> b.ancestor bn.height tipNode
+              keep $ \m ->
+                if m.memoTip == t
+                  then m {memoOnTip = Map.insert h r m.memoOnTip}
+                  else m {memoTip = t, memoOnTip = Map.singleton h r}
+              return r,
+            locatorOf = \bn -> do
+              let h = headerHash bn.header
+              l <- known (Map.lookup h . (.memoLocators)) >>= maybe (b.locator bn) return
+              keep $ \m -> m {memoLocators = Map.insert h l m.memoLocators}
+              return l,
+            ancestorsUp = \bn lo hi -> do
+              let h = headerHash bn.header
+              ns <-
+                known (\m -> mapM (\k -> Map.lookup (h, k) m.memoAncestors) [lo .. hi])
+                  >>= maybe (walkDown b readNode bn lo hi) return
+              -- the ancestors are blocks that the step may look up too, such
+              -- as those it asks the peer for
+              keep $ \m ->
+                m
+                  { memoAncestors = foldl' (\acc n -> Map.insert (h, n.height) n acc) m.memoAncestors ns,
+                    memoNodes = foldl' (\acc n -> Map.insert (headerHash n.header) n acc) m.memoNodes ns
+                  }
+              return ns
+          }
+      commit = do
+        m <- readIORef next
+        atomicModifyIORef' ref (\ms -> (Map.insert key m ms, ()))
+  return (rd, commit)
   where
-    readNode h =
-      lookFor (Map.lookup h . (.memoNodes)) >>= \case
-        Just bn -> return (Just bn)
-        Nothing ->
-          b.header h >>= \case
-            Nothing -> return Nothing
-            Just bn -> do
-              keep $ \m -> m {memoNodes = bounded maxNodes h bn m.memoNodes}
-              return (Just bn)
     ref = case b.shared of Shared _ _ r -> r
-    lookFor :: (Memo -> a) -> IO a
-    lookFor f = f <$> readIORef ref
-    keep f = atomicModifyIORef' ref (\m -> (f m, ()))
-    bounded :: Int -> BlockHash -> v -> Map BlockHash v -> Map BlockHash v
-    bounded n k v mp
-      | Map.size mp >= n = Map.singleton k v
-      | otherwise = Map.insert k v mp
 
 -- | Who opened a connection, as the machine of this node is told.
 data Role
@@ -820,6 +840,9 @@ data Wanted = Wanted
     flyingHere :: ![BlockHash],
     -- | the peer serves the last blocks only (Bitcoin Core)
     limited :: !Bool,
+    -- | the machine is that of Bitcoin Cash Node, whose block download
+    -- starts from another block than that of Bitcoin Core
+    cashNode :: !Bool,
     -- | blocks whose data may be sent
     bodies :: ![BlockHash],
     -- | blocks that may be sent as compact blocks
@@ -845,6 +868,7 @@ nothingWanted =
       announced = [],
       flyingHere = [],
       limited = False,
+      cashNode = False,
       bodies = [],
       compacts = [],
       txids = [],
@@ -999,7 +1023,11 @@ sameAnswers a b = a {now = 0} == b {now = 0}
 --   is read once, some 34 reads of the store, and later steps only ask
 --   the application the status of its blocks.
 gather :: Backend -> Application n -> Int -> Wanted -> IO Answers
-gather b = gatherWith (memoised b) b
+gather b app key w = do
+  (rd, commit) <- memoised b key
+  a <- gatherWith rd b app key w
+  commit
+  return a
 
 -- | 'gather' with every header read from the backend, as it was before the
 -- memo: what the memo must agree with.
@@ -1228,6 +1256,15 @@ ancestorsFor rd tipNode known ranged others info w = do
           | otherwise -> case Map.lookup n byHeight of
               Just a -> return a
               Nothing -> error ("ancestorsFor: the headers of the message have no height " <> show n)
+      -- the work of the ancestor of a block at a height, when it is stored
+      workAt :: Top -> BlockHeight -> IO (Maybe Integer)
+      workAt top n = case top of
+        Stored s
+          | n >= s.height -> return (Just s.work)
+          | otherwise -> fmap (.work) . listToMaybe <$> upFrom s n n
+        Fresh p _ _
+          | n <= p.height -> workAt (Stored p) n
+          | otherwise -> return Nothing
       -- the height of the last block in common, by the bisection of
       -- 'P.lastCommonAncestor', which asks the same heights
       forkOf a c = do
@@ -1290,23 +1327,35 @@ ancestorsFor rd tipNode known ranged others info w = do
     let ahead = case top of
           Stored s -> s.work >= tipNode.work
           Fresh {} -> True
-    when ahead $ do
-      fromTip <- forkOf top tipTop
-      fromKept <- case w.common >>= nodeOf of
-        Just lc -> do
-          when (lc.height < topHeight top) (void (ancTop top lc.height))
-          f <- forkOf (Stored lc) top
-          return [lc.height, f]
-        Nothing -> return []
-      start <-
-        if topHeight top >= tipNode.height
-          then return tipTop
-          else
-            upFrom tipNode (topHeight top) (topHeight top) >>= \case
-              [a] -> return (Stored a)
-              _ -> error "ancestorsFor: one ancestor of the tip asked, and not one given"
-      fromStart <- forkOf start top
-      forM_ (nub (fromTip : fromStart : fromKept)) (window top)
+    when ahead $
+      if w.cashNode
+        then do
+          -- from the last block in common kept, or else from the ancestor
+          -- of the tip at the height of the block
+          start <- case w.common >>= nodeOf of
+            Just lc -> return (Stored lc)
+            Nothing
+              | topHeight top >= tipNode.height -> return tipTop
+              | otherwise ->
+                  upFrom tipNode (topHeight top) (topHeight top) >>= \case
+                    [a] -> return (Stored a)
+                    _ -> error "ancestorsFor: one ancestor of the tip asked, and not one given"
+          forkOf start top >>= window top
+        else do
+          -- from the fork with the tip, unless the last block in common
+          -- kept has as much work and is still under the block
+          fork <- forkOf top tipTop
+          forkWork <- workAt top fork
+          kept <- case w.common >>= nodeOf of
+            Just lc | lc.height <= topHeight top -> do
+              under <- (== headerHash lc.header) <$> ancTop top lc.height
+              return [lc.height | under, maybe True (<= lc.work) forkWork]
+            _ -> return []
+          -- a fork among the headers of the message, whose work is not
+          -- known here: both
+          case (kept, forkWork) of
+            (k : _, Just _) -> window top k
+            _ -> forM_ (nub (fork : kept)) (window top)
   -- the direct fetch: the parents of the first header down to the active
   -- chain, or until more than 16 blocks to fetch were passed, as the walk
   -- of the machine stops; counted here from the first header's parent, so
@@ -1566,6 +1615,9 @@ stepOn b key m app c input = do
             announced = asked.announced <> v0.stateAnnounced,
             flyingHere = v0.summary.flying,
             limited = v0.limitedPeer,
+            cashNode = case c of
+              P.BchnConnection {} -> True
+              P.CoreConnection {} -> False,
             locating = True,
             bodies = asked.bodies <> queuedBlocks,
             compacts =
@@ -1771,4 +1823,6 @@ data Form = AsStored | Stripped
 -- | Forget a connection that ended.
 closeSession :: Backend -> Int -> IO ()
 closeSession b key = case b.shared of
-  Shared v _ _ -> atomically (modifyTVar' v (Map.delete key))
+  Shared v _ r -> do
+    atomically (modifyTVar' v (Map.delete key))
+    atomicModifyIORef' r (\ms -> (Map.delete key ms, ()))

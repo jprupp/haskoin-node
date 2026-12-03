@@ -105,16 +105,20 @@ Three things are shared between driven connections:
 - **The summaries** (`Shared`): what each connection counts for the others,
   in one `TVar` that each writes after its own step. A step reads the
   summaries of the others as they were when it began.
-- **The memo of the headers** (`Memo`, in `Shared`): what the steps have
-  read of the headers that cannot change, in one `IORef` that each step
-  reads and adds to with `atomicModifyIORef'`: the node of a stored header,
-  the locator of a block, the ancestor of a block at a height, and whether
-  a block is on the chain of a given tip. Each entry is a function of hashes alone, so two connections that
-  read the same block at once write the same value, and a step that reads
-  an entry that another just replaced reads it again from the store. The
-  best header, the tip and the status of blocks, which change, are not in
-  it: a step reads the best header from the memory of the chain process
-  (`chainGetBest`), and the other two from the application.
+- **The memo of the headers** (`Memo`, in `Shared`): what the last step of
+  each connection read of the headers that cannot change, in one `IORef`
+  that maps a connection to its memo: the node of a stored header, the
+  locator of a block, the ancestor of a block at a height, and whether a
+  block is on the chain of a given tip. A step reads the memos as it starts,
+  looks in its own and then in those of the others before the store, and
+  as it ends replaces its own with what it read, with `atomicModifyIORef'`;
+  `closeSession` removes it. Each entry is a function of hashes alone, so
+  what one connection finds in the memo of another is right. The memo of a
+  connection is as large as the working set of one of its steps, whatever
+  the height of the chain or how long the node runs. The best header, the
+  tip and the status of blocks, which change, are not in it: a step reads
+  the best header from the memory of the chain process (`chainGetBest`),
+  and the other two from the application.
 - **The application.** Its functions are called from the thread of each
   connection, several at a time: it has to be safe for that.
 
