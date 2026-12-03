@@ -119,6 +119,8 @@ module Haskoin.Node.Driver
     sameAnswers,
     gather,
     gatherDirect,
+    unprotected,
+    expired,
   )
 where
 
@@ -516,6 +518,38 @@ seamed _ c = case c of
   P.BchnConnection o s ->
     let b = s.blocks
      in P.BchnConnection o s {BS.blocks = b {BS.syncStarted = True, BS.chainSync = b.chainSync {BS.protect = True}}}
+
+-- | For tests: the session with its peer no longer protected from the
+-- chain-sync check of outbound peers (@ConsiderEviction@), which @seamed@
+-- turns off on every connection that this node opens, so that the check and
+-- the @getheaders@ it sends can be driven through 'advance'.
+unprotected :: Session -> Session
+unprotected (Session m app c lw) = Session m app c' lw
+  where
+    c' = case c of
+      P.CoreConnection o s ->
+        let b = s.blocks
+         in P.CoreConnection o s {CS.blocks = b {CS.chainSync = b.chainSync {CS.protect = False}}}
+      P.BchnConnection o s ->
+        let b = s.blocks
+         in P.BchnConnection o s {BS.blocks = b {BS.chainSync = b.chainSync {BS.protect = False}}}
+
+-- | For tests: the session with the chain-sync timeout that runs, if one
+-- does, past, as twenty minutes later; the next step fires it.
+expired :: Session -> Session
+expired (Session m app c lw) = Session m app c' lw
+  where
+    c' = case c of
+      P.CoreConnection o s ->
+        let b = s.blocks
+            cs = b.chainSync
+         in P.CoreConnection o s {CS.blocks = b {CS.chainSync = if cs.timeout > 0 then cs {CS.timeout = 1} else cs}}
+      P.BchnConnection o s ->
+        let b = s.blocks
+            cs = b.chainSync
+         in P.BchnConnection
+              o
+              s {BS.blocks = b {BS.chainSync = if cs.syncTimeout > 0 then cs {BS.syncTimeout = 1} else cs}}
 
 -- | SEAM: what the machine of a connection is given of a message. On a
 -- connection that this node opened, @headers@ and the blocks of an @inv@

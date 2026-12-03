@@ -364,6 +364,9 @@ directly.
   those of the best header and of its parent, which the model of the peer
   puts in its own `getheaders` (`genesisFacts` for a node with the genesis
   block alone); a peer reads them again only when the best header changes.
+  `unprotected` and `expired` of `Haskoin.Node.Driver`, for tests, drive
+  the chain-sync check of an outbound peer, which the node turns off, to
+  show that the driver gives it the old tip, its parent and its locator.
 
 ### Removed
 - `directory` and `process` from the dependencies of the tests, which used
