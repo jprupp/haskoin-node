@@ -44,6 +44,14 @@
 --   says that a request goes unanswered because the node lacks a block. This
 --   node's chain is a lower bound of the node's, not a copy of it, and a
 --   guess that the node lacks a block would fail requests that it serves.
+-- * Every block is taken to be on one chain, that of this node's best
+--   header. The machine asks the ancestors of blocks when it downloads
+--   blocks from this node (@ancestorOf@), after a @getdata@ of this node: of
+--   a block at a height below its own, the answer is this node's header at
+--   that height when the facts hold it, and else the best header standing
+--   in at that height, as a block that this node does not know stands at
+--   the height of the best header. The blocks have their data, so the
+--   download asks nothing, which no judgement depends on.
 -- * A disconnection that depends on what is guessed, such as the node
 --   running out of upload bandwidth or having pruned a block, is left to
 --   happen. A message is refused only for what the rules decide whatever the
@@ -472,7 +480,15 @@ factsEnv net facts =
         if n == facts.best.height
           then Just tip
           else info <$> atHeight n,
-      P.bestHeader = tip
+      P.bestHeader = tip,
+      P.ancestorOf = \h n ->
+        let b = lookupInfo h
+         in if
+              | n == b.height -> b
+              | n > b.height ->
+                  error ("factsEnv: ancestorOf: height " <> show n <> " above block " <> T.unpack (blockHashToHex h))
+              | n == 0 -> info (genesisNode net)
+              | otherwise -> maybe (tip {P.height = n} :: P.BlockInfo) info (atHeight n)
     }
   where
     info n =
