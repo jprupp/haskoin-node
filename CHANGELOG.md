@@ -352,9 +352,11 @@ directly.
   reads the best header from the memory of the chain process. A tick, a
   ping, an `inv` or a `tx` reads no header while the tip and the best header
   stay; a new best header is read once for all the connections. Locators
-  are gathered for the machine of Bitcoin Core only, the one that asks for
-  them, and for every block that it may ask about; a locator that it lacks
-  is an error, and no longer the hash of the block alone.
+  are gathered for every block that a machine may ask about; a locator that
+  it lacks is an error, and no longer the hash of the block alone. Known
+  defect: the machine of Bitcoin Cash Node of the pinned haskoin-core builds
+  its own locators from the few blocks of a step, and sends the best header
+  alone; it is to take those of the driver, as that of Bitcoin Core does.
 
 ### Removed
 - `directory` and `process` from the dependencies of the tests, which used

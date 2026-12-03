@@ -4,7 +4,7 @@
 module Haskoin.Node.Driver.ReadsSpec (spec) where
 
 import Control.Exception (throwIO)
-import Control.Monad (foldM, forM, forM_)
+import Control.Monad (foldM, forM, forM_, when)
 import Data.IORef
 import Data.Set qualified as Set
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -64,6 +64,25 @@ spec = describe "Haskoin.Node.Driver reads" $ do
           (onHeaders.nLocator, onHeaders.nHeader <= 120, onHeaders.nAncestor <= 20) `shouldBe` (0, True, True)
           (next.nLocator <= 1, next.nAncestor) `shouldBe` (True, 0)
           later {nBest = 0} `shouldBe` mempty
+      -- The initial getheaders to a peer that connected, from the parent
+      -- of the best header (@GetLocator@ of both nodes): every entry, down
+      -- to the genesis block. A locator cut short is answered from the
+      -- genesis block by a peer that knows none of what is left of it.
+      it "sends the whole locator of the parent of the best header in its first getheaders" $
+        withCounted net $ \chain _ feed start -> do
+          -- The machine of Bitcoin Cash Node of haskoin-core 65a8944b walks
+          -- the blocks that the step looked up, and sends the best header
+          -- alone, where it meant the parent with 17 more entries down to
+          -- the genesis block. It is to take the locator of its environment,
+          -- which the driver gathers, as the machine of Bitcoin Core does.
+          when (net == bchRegTest) $
+            pendingWith "the machine of Bitcoin Cash Node builds its own locator (haskoin-core 65a8944b)"
+          ver <- remoteVersion net (fullNodeServices net) 42
+          (_, out) <- feed start [InMessage (MVersion ver), InMessage MVerAck, InTick]
+          bestNow <- chainGetBest chain
+          parent <- chainGetBlock chain bestNow.header.prev >>= maybe (fail "no parent of the best header") return
+          expected <- chainLocator chain parent
+          [gh.locator | OutMessage (MGetHeaders gh) <- out] `shouldBe` [expected]
   sameAnswersSpec
 
 -- | The memo of the connections against the reads of the backend. A chain

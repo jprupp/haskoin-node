@@ -642,8 +642,10 @@ view = \case
                 <> b.toAnnounce
                 <> b.blockInvs
                 <> b.toRequest,
-            -- the machine of Bitcoin Cash Node builds its locators itself
-            stateLocators = [],
+            -- the chain sync of an outbound peer asks from the parent of
+            -- its header (the machine of haskoin-core 65a8944b still builds
+            -- its locators itself: see 'Wanted')
+            stateLocators = maybe [] (\w -> [w.hash]) b.chainSync.workHeader,
             stateAnnounced = b.toAnnounce,
             stateTxs = s.relay.txsToSend,
             wantsMempool = s.relay.sendMempool,
@@ -670,7 +672,13 @@ data Wanted = Wanted
     locators :: ![BlockHash],
     -- | the machine asks for locators (@locatorFrom@ of its environment): those of
     -- 'locators', of the best header, of the tip and of their parents are
-    -- gathered; otherwise none is, and 'locators' are only looked up
+    -- gathered; otherwise none is, and 'locators' are only looked up. Both
+    -- machines are given them. The machine of Bitcoin Cash Node of
+    -- haskoin-core 65a8944b does not ask yet: it walks the blocks of the
+    -- environment, which holds only those that the step looked up, and so
+    -- sends a locator cut short (often the best header alone, or the hash of
+    -- the block where it meant its parent); it is to ask as that of Bitcoin
+    -- Core does.
     locating :: !Bool,
     -- | blocks whose data may be sent
     bodies :: ![BlockHash],
@@ -947,9 +955,8 @@ environment b a =
       P.mempoolTxs = a.wholePool,
       P.mempoolMinFee = a.minFee,
       P.bestHeader = a.bestInfo,
-      -- 'gather' reads every locator that the machine of Bitcoin Core asks
-      -- for (see 'Wanted'), and the machine of Bitcoin Cash Node builds its
-      -- own: a locator missing here is a block that a new version of a
+      -- 'gather' reads every locator that the machines ask for (see
+      -- 'Wanted'): a locator missing here is a block that a new version of a
       -- machine asks about, and a locator of the block alone would be a
       -- wrong answer given silently
       P.locatorFrom = \h -> case Map.lookup h a.located of
@@ -1133,9 +1140,7 @@ stepOn b key m app c input = do
         asked
           { lookups = asked.lookups <> v0.stateBlocks <> queuedBlocks,
             locators = asked.locators <> v0.stateLocators,
-            locating = case m of
-              P.BitcoinCore _ -> True
-              P.BitcoinCashNode _ -> False,
+            locating = True,
             bodies = asked.bodies <> queuedBlocks,
             compacts =
               asked.compacts
