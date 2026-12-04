@@ -133,6 +133,7 @@ test-suite spec
       Haskoin.Node.Peer.RemoteDownloadSpec
       Haskoin.Node.Peer.RemoteSpec
       Haskoin.Node.Peer.RequestSpec
+      Haskoin.Node.PeerHeapSpec
       Haskoin.Node.PeerMgr.AddressesSpec
       Haskoin.Node.PeerMgr.AddrManSpec
       Haskoin.Node.PeerMgr.HandshakeSpec

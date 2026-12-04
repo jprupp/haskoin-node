@@ -383,6 +383,15 @@ directly.
   `-Wunused-packages` warned of.
 
 ### Fixed
+- **A connection kept some of every message and every tick, for as long as
+  it was open.** Its loop ran itself again and then returned, which kept a
+  frame for each step (some 72 bytes), and each step of a connection to
+  Bitcoin Core wrote the set of the transactions asked of the peers
+  unevaluated, each holding the one before (some 144 bytes): with ten ticks
+  a second a connection, an idle store grew by tens of megabytes an hour.
+  The loop now runs itself last, and the set is written evaluated, and only
+  when it changes. A spec bounds the live heap of a connection over 40,000
+  pings.
 - **The chain kept some of every header that it took, for as long as it
   ran.** Three records of the chain were written unevaluated, each holding
   the one before: the arrivals of the finalization of Bitcoin Cash Node

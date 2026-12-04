@@ -651,7 +651,7 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
         case arrival of
           Clock -> do
             clock' <- liftIO (registerDelay tickMicros)
-            feed s [InTick] >>= mapM_ (`loop` clock')
+            feed s [InTick] >>= goOn clock'
           FromNode KillPeer -> liftIO $ logDebug logger (label <> " disconnecting")
           FromNode (SendMessage m) -> do
             liftIO $ logDebug logger (label <> " sending cmd " <> cs (show (msgType m)))
@@ -661,18 +661,23 @@ drivenSession cfg@PeerConfig {label, net, pub, logger} p inbox d ad = do
             liftIO . logWarn logger $
               label <> " not sending cmd " <> cs (show (msgType m)) <> ": " <> judgementText j
             loop s clock
-          FromNode (Tell n) -> feed s [InNotice n] >>= mapM_ (`loop` clock)
+          FromNode (Tell n) -> feed s [InNotice n] >>= goOn clock
           FromNode (Faulted why) -> liftIO (throwIO (ErrorCall (cs why)))
           FromPeer (Good m payload) -> do
             -- the block download runs while it has a sink here
             fetching <- isJust <$> liftIO (readTVarIO d.sink)
             s' <- feed s (maybe [] (pure . InMessage) (forMachine d.role fetching m))
             liftIO (deliver m payload)
-            mapM_ (`loop` clock) s'
+            goOn clock s'
           FromPeer (Bad e fatal) -> do
             s' <- feed s [InFrame e]
             liftIO (mapM_ fail' fatal)
-            mapM_ (`loop` clock) s'
+            goOn clock s'
+      -- The loop again with the session that goes on, as the last action:
+      -- @mapM_ (`loop` clock)@ ran the loop and then @return ()@, which kept
+      -- a frame for every step, some 36 bytes a tick, ten ticks a second
+      -- for each connection, for as long as it was open.
+      goOn clock = maybe (return ()) (`loop` clock)
       -- Give inputs to the machine, the ones that a step adds first; the
       -- session that goes on, or nothing when the machine closed it.
       feed s [] = return (Just s)

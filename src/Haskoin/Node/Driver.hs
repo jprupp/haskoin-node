@@ -1745,7 +1745,12 @@ stepOn b key m app c input = do
           let unasked = filter (`Set.notMember` seen) new
               -- the set is only a recent memory: start again when full
               kept = if Set.size seen > 50000 then Set.empty else foldr Set.delete seen done
-          writeTVar asked (foldr Set.insert kept unasked)
+          -- written evaluated, and only when it changes: every step of every
+          -- connection to Bitcoin Core comes here, and an unevaluated set
+          -- held the one before it, some 20 bytes a step for as long as the
+          -- node ran
+          unless (null unasked && null done) $
+            writeTVar asked $! foldr Set.insert kept unasked
           return unasked
         return (map (InNotice . RequestTx) fresh)
       _ -> return []
