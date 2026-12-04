@@ -971,13 +971,17 @@ getReceiver :: Chain -> Peer -> IO Receiver
 getReceiver ch p = maybe newReceiver id . lookup p . (.receivers) <$> readTVarIO ch.state
 
 -- | Keep what the chain knows of a peer. The list is written evaluated,
--- spine and entries: each message of headers writes it, and a lazy filter
--- held every list before it, with the receivers and the messages that they
--- came from, some 480 bytes an announced block.
+-- spine and entries, with the best header of each: each message of headers
+-- writes it, and a lazy filter held every list before it, and a lazy best
+-- header every receiver before it, with the headers that they came from,
+-- some 450 bytes an announced block.
 setReceiver :: Chain -> Peer -> Receiver -> IO ()
 setReceiver ch p r = atomically . modifyTVar' ch.state $ \s ->
   let rs = (p, r) : filter ((/= p) . fst) s.receivers
-   in r `seq` foldr (\(_, x) acc -> x `seq` acc) () rs `seq` s {receivers = rs}
+      -- a receiver with its best header: a lazy one held the receiver before
+      evaluated :: Receiver -> ()
+      evaluated x = x `seq` maybe () (`seq` ()) x.bestKnown
+   in foldr (\(_, x) acc -> evaluated x `seq` acc) () rs `seq` s {receivers = rs}
 
 -- | Whether a stored header is marked, or descends from a marked block.
 markedUnder :: Chain -> [BlockNode] -> BlockNode -> IO Bool

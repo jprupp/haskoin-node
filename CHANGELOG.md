@@ -396,8 +396,9 @@ directly.
   ran.** Three records of the chain were written unevaluated, each holding
   the one before: the arrivals of the finalization of Bitcoin Cash Node
   (each entry held the whole message of headers that it came from, some 330
-  bytes a header), the list of what it knows of each peer (written at every
-  message of headers, some 450 bytes an announced block, on both chains),
+  bytes a header), the list of what it knows of each peer and the best
+  header of each (written at every message of headers, each holding the one
+  before, some 450 bytes an announced block, on both chains),
   and the state of the headers sync. They are now kept evaluated, and the
   chain writes its state with `modifyTVar'`. The arrivals also join a batch
   that continues the last within a second of it, at the later time: a store

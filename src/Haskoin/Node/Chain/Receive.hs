@@ -387,7 +387,9 @@ receiveAfter net p lastNode loc ibd r0 = (r2, more <> dismiss, sendHeaders)
   where
     full = p.count == maxHeadersResults
     more = [Ask loc | full, not p.haveSync]
-    r1 = r0 {unconnecting = 0, bestKnown = Just best}
+    -- the best header evaluated: unevaluated, it held the receiver before
+    -- it, and each that one held, a receiver and a header a message
+    r1 = r0 {unconnecting = 0, bestKnown = Just $! best}
     best = case r0.bestKnown of
       Just b | b.work > lastNode.work -> b
       _ -> lastNode
