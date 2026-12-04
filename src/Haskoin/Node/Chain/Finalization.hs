@@ -91,7 +91,7 @@ finalizationParams net = case net.chain of
 newtype Received = Received [Arrival]
 
 -- | A batch of headers, or batches that came within a second, one after the
--- other (t'Received').
+-- other (@Received@).
 data Arrival = Arrival
   { -- | when the first batch of the entry came: no later batch joins it
     -- after a second
