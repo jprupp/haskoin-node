@@ -409,7 +409,8 @@ directly.
   only, and not from the block of a `block` message or a block queued for
   announcement, which the machines do not take for a block of the peer:
   each `block` message of a store that synced read the 1024 blocks after
-  its tip and their status, and 6000 regtest blocks took 50 s instead of 5. An ancestor that a machine asks and the driver did not
+  its tip and their status, and 6000 regtest blocks took 50 s instead of 5.
+  An ancestor that a machine asks and the driver did not
   gather is an error. The model of the peer (`Haskoin.Node.Peer.Remote`)
   answers the ancestors that the block download of the node at the other
   end asks after a `getdata` of several blocks, which raised an error on
