@@ -6,7 +6,7 @@ module Haskoin.Node.ChainSpec (spec) where
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (ErrorCall (..), evaluate)
-import Control.Monad (forM, forM_, forever, replicateM_, void)
+import Control.Monad (foldM, forM, forM_, forever, replicateM_, void)
 import Data.List (isInfixOf)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
@@ -18,7 +18,8 @@ import Haskoin.Node.Peer.Lock (Lock (..))
 import Haskoin.Node.Test
 import NQE
 import Test.HUnit (assertFailure)
-import System.Mem (getAllocationCounter)
+import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats, getRTSStatsEnabled)
+import System.Mem (getAllocationCounter, performMajorGC)
 import System.Timeout (timeout)
 import Test.Hspec hiding (pending)
 
@@ -186,6 +187,45 @@ syncPeer ct label hs = do
   _ <- waitHeight ct (fromIntegral (length hs))
   return fp
 
+-- | What the chain keeps of the headers that it took does not grow with
+-- them: a peer sends 20,000 headers, 2000 a message, and the live heap is
+-- no larger after the last message than after the first. The record of the
+-- arrivals of the finalization of Bitcoin Cash Node once held, lazily,
+-- every message of headers that it was built from, some 330 bytes a
+-- header, for as long as the chain ran.
+heapSpec :: Spec
+heapSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
+  describe ("header chain on " <> net.name) $
+    it "keeps no heap for the headers that it took" $ withChainTest net 600 $ \ct -> do
+      enabled <- getRTSStatsEnabled
+      if not enabled
+        then expectationFailure "the test suite runs with +RTS -T"
+        else do
+          t0 <- subtract 40000 <$> nowTimestamp
+          let live = performMajorGC >> ((.gc.gcdetails_live_bytes) <$> getRTSStats)
+              -- each message made from the last header of the one before,
+              -- so that the test holds no header that it sent
+              next (parent, t) = mkHeaders net 0 parent t 2000
+          fp <- connectPeer ct "a"
+          (_, sizes) <-
+            foldM
+              ( \(from, acc) i -> do
+                  let chunk = next from
+                  sendHeaders ct fp chunk
+                  _ <- waitHeight ct (fromIntegral (2000 * i))
+                  size <- live
+                  top <- (.header) <$> chainGetBest ct.chain
+                  return ((top, top.timestamp + 1), acc <> [size])
+              )
+              ((net.genesisHeader, t0), [])
+              [1 :: Int .. 10]
+          case sizes of
+            first : rest -> do
+              let growth = toInteger (maximum rest) - toInteger first
+              -- 18,000 headers: a leak of 30 bytes a header fails
+              growth `shouldSatisfy` (< 512 * 1024)
+            [] -> expectationFailure "no sizes"
+
 -- | The header with the first nonce for which its hash is above its target.
 -- Only its proof of work is wrong: its bits, time and parent are those of a
 -- valid header.
@@ -209,6 +249,7 @@ invalidPow h =
 spec :: Spec
 spec = do
   chainSpec
+  heapSpec
   referenceSpec
   costSpec
   tipCostSpec

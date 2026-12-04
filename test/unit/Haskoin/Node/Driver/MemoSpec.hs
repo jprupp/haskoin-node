@@ -16,6 +16,8 @@ import Haskoin.Node.Driver
 import Haskoin.Node.Test
 import NQE (withPublisher)
 import Test.Hspec
+import System.Mem (performMajorGC)
+import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 
 -- | The most entries that the memo of one connection holds in these tests:
 -- the blocks of its state, the tip and the best header, a few locators, and
@@ -57,6 +59,26 @@ spec = describe "Haskoin.Node.Driver memo" $
         case map snd (drop 1 sizes) of
           second : rest -> rest `shouldSatisfy` all (<= second + 100)
           [] -> expectationFailure "no sizes"
+    -- Eight connections tick with nothing to do, 100,000 steps in all:
+    -- the live heap is no larger after them than after the first 10,000. A
+    -- step that kept a link to the one before, a summary or a memo written
+    -- unevaluated, would grow it by each step.
+    it "keeps the heap flat over 100,000 idle steps" $
+      withHarness net 300 $ \h -> do
+        _ <- h.tipAt 200
+        ss <- mapM (\k -> h.connect k (if even k then RoleInbound else RoleOutbound)) [0 .. 7]
+        let live = performMajorGC >> ((.gc.gcdetails_live_bytes) <$> getRTSStats)
+            rounds ss0 0 = return ss0
+            rounds ss0 r = do
+              ss1 <- mapM (\(k, s) -> h.feed k s [InTick]) (zip [0 ..] ss0)
+              rounds ss1 (r - 1 :: Int)
+        s1 <- rounds ss 1250
+        early <- live
+        s2 <- rounds s1 11250
+        late <- live
+        length s2 `shouldBe` 8
+        -- 90,000 steps: a leak of 3 bytes a step fails
+        (toInteger late - toInteger early) `shouldSatisfy` (< 256 * 1024)
     -- Thirty connections open, take some steps and close, while the tip
     -- moves from one branch to the other: only the open ones have a memo.
     it "keeps no memo of a closed connection, across reorganisations" $

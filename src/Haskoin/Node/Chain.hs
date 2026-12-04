@@ -419,7 +419,7 @@ chainMessage ch = \case
     logDebug ch.config.logger ("Disconnected peer " <> p.label)
     releaseIfSyncing ch p
     update ch (peerDisconnected p)
-    atomically . modifyTVar ch.state $ \s -> s {receivers = filter ((/= p) . fst) s.receivers}
+    atomically . modifyTVar' ch.state $ \s -> s {receivers = filter ((/= p) . fst) s.receivers}
     syncNext ch
   ChainHeaders p hs -> whenConnected ch p (processHeaders ch p hs)
   ChainBlocksAnnounced p bhs -> whenConnected ch p (processAnnouncement ch p bhs)
@@ -643,7 +643,7 @@ arrived ch hs = forM_ (F.finalizationParams ch.config.net) $ \params -> do
               lastNode = BlockNode {header = lastH, height = top, work = 0, skip = headerHash lastH}
           -- the node of the last header is stored by the import; only its
           -- height and hash are read
-          atomically . modifyTVar ch.state $ \s ->
+          atomically . modifyTVar' ch.state $ \s ->
             s {arrivals = F.received now (par.height + 1) lastNode (F.prune params now s.arrivals)}
     _ -> return ()
 
@@ -823,7 +823,7 @@ releaseIfSyncing ch p = do
 
 -- | Apply a transition to the sync state.
 update :: Chain -> (SyncState Peer -> SyncState Peer) -> IO ()
-update ch f = atomically . modifyTVar ch.state $ \s -> s {sync = f s.sync}
+update ch f = atomically . modifyTVar' ch.state $ \s -> s {sync = f s.sync}
 
 getStatus :: Chain -> Peer -> IO (Maybe PeerStatus)
 getStatus ch p = peerStatus p . (.sync) <$> readTVarIO ch.state
@@ -966,7 +966,7 @@ getReceiver :: Chain -> Peer -> IO Receiver
 getReceiver ch p = maybe newReceiver id . lookup p . (.receivers) <$> readTVarIO ch.state
 
 setReceiver :: Chain -> Peer -> Receiver -> IO ()
-setReceiver ch p r = atomically . modifyTVar ch.state $ \s ->
+setReceiver ch p r = atomically . modifyTVar' ch.state $ \s ->
   s {receivers = (p, r) : filter ((/= p) . fst) s.receivers}
 
 -- | Whether a stored header is marked, or descends from a marked block.
@@ -1030,14 +1030,14 @@ markInvalid ch h =
       st <- readTVarIO ch.state
       let ms = n : filter (/= n) st.marks
       putMark (configDB ch.config) h
-      atomically . modifyTVar ch.state $ \s -> s {marks = ms}
+      atomically . modifyTVar' ch.state $ \s -> s {marks = ms}
       -- a final block that the mark covers goes back to the parent of the
       -- mark, as a disconnected final block does in Bitcoin Cash Node
       forM_ st.finalized $ \f -> do
         covered <- markedUnder ch [n] f
         when covered $ do
           par <- chainGetBlock ch n.header.prev
-          atomically . modifyTVar ch.state $ \s -> s {finalized = par}
+          atomically . modifyTVar' ch.state $ \s -> s {finalized = par}
       best <- withDB ch getBestBlockHeader
       bad <- markedUnder ch [n] best
       when bad $ bestValid ch ms >>= resetBest ch
@@ -1057,7 +1057,7 @@ reconsider ch h =
       gone <- filterM (\m -> (||) <$> markedUnder ch [m] n <*> markedUnder ch [n] m) st.marks
       forM_ gone $ \m -> deleteMark (configDB ch.config) (headerHash m.header)
       let ms = filter (`notElem` gone) st.marks
-      atomically . modifyTVar ch.state $ \s -> s {marks = ms}
+      atomically . modifyTVar' ch.state $ \s -> s {marks = ms}
       unless (null gone) $ do
         bestValid ch ms >>= resetBest ch
         chainEvent ch (ChainReconsidered n)
@@ -1083,7 +1083,7 @@ newTip ch h =
   chainGetBlock ch h >>= \case
     Nothing -> logWarn ch.config.logger ("New tip of the application without its header: " <> blockHashToHex h)
     Just tip -> do
-      atomically . modifyTVar ch.state $ \s -> s {active = tip}
+      atomically . modifyTVar' ch.state $ \s -> s {active = tip}
       forM_ (F.finalizationParams ch.config.net) $ \params -> do
         now <- getCurrentTime
         st <- readTVarIO ch.state
@@ -1096,7 +1096,7 @@ newTip ch h =
                     return [t | a == Just c]
                   Nothing -> return []
               return (listToMaybe (concat ts))
-        atomically . modifyTVar ch.state $ \s -> s {arrivals = arrivals}
+        atomically . modifyTVar' ch.state $ \s -> s {arrivals = arrivals}
         found <-
           F.walkToFinalize
             params
@@ -1121,7 +1121,7 @@ newTip ch h =
             F.AlreadyFinal -> return ()
             F.Finalize c' -> do
               logDebug ch.config.logger ("Final block at height " <> cs (show c'.height))
-              atomically . modifyTVar ch.state $ \s -> s {finalized = Just c'}
+              atomically . modifyTVar' ch.state $ \s -> s {finalized = Just c'}
   where
     -- whether the first descends from the second, or is it
     descends a b

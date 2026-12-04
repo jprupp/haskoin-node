@@ -75,6 +75,10 @@ finalizationParams net = case net.chain of
 
 -- | When the headers of the last two hours were received: for each batch,
 -- the time, the height of its first new header and the node of its last.
+-- Kept evaluated, spine and entries ('received', 'prune'): the chain keeps
+-- it for hours, and a lazy entry held the whole message of headers that it
+-- was built from, and a lazy list each list that it was pruned from, some
+-- 330 bytes a header that never went.
 newtype Received = Received [(UTCTime, BlockHeight, BlockNode)]
 
 -- | No header received.
@@ -83,12 +87,14 @@ noneReceived = Received []
 
 -- | New headers were received at a time, from a height up to a node.
 received :: UTCTime -> BlockHeight -> BlockNode -> Received -> Received
-received t from to (Received rs) = Received ((t, from, to) : rs)
+received t from to (Received rs) = t `seq` from `seq` to `seq` Received ((t, from, to) : rs)
 
 -- | Forget the batches older than the delay: their headers are final as
 -- those loaded from disk are.
 prune :: FinalizationParams -> UTCTime -> Received -> Received
-prune p now (Received rs) = Received [r | r@(t, _, _) <- rs, p.finalizationDelay `addUTCTime` t > now]
+prune p now (Received rs) = foldr seq () kept `seq` Received kept
+  where
+    kept = [r | r@(t, _, _) <- rs, p.finalizationDelay `addUTCTime` t > now]
 
 -- | The batches whose heights cover a height, the oldest first: the header
 -- at that height was received at the time of the first one whose last node

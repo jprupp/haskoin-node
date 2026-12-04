@@ -87,7 +87,8 @@ tests:
       # the Podman helpers of Haskoin.Node.RegtestSpec, next to the
       # Containerfile of their image
       - test/regtest
-    ghc-options: -threaded -rtsopts -with-rtsopts=-N
+    # -T: the heap specs read the size of the live heap
+    ghc-options: -threaded -rtsopts "-with-rtsopts=-N -T"
     build-tools:
       - hspec-discover
     dependencies:
