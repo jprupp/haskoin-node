@@ -23,6 +23,9 @@ nodes = zipWith node [1 ..] (mkHeaders net 0 net.genesisHeader 1600000000 30)
 at :: Int -> BlockNode
 at i = nodes !! (i - 1)
 
+hashAt :: Int -> BlockHash
+hashAt i = headerHash (at i).header
+
 t0 :: UTCTime
 t0 = posixSecondsToUTCTime 1700000000
 
@@ -160,16 +163,35 @@ spec = do
 
   describe "received" $ do
     it "covers the heights of a batch until the delay passes" $ do
-      let r = received (hours 1) 5 (at 9) noneReceived
+      let r = received (hours 1) (hashAt 4) 5 (at 9) noneReceived
       map fst (runsAt 7 r) `shouldBe` [hours 1]
       runsAt 10 r `shouldBe` []
       runsAt 4 r `shouldBe` []
-      runsAt 7 (prune params (hours 2.9) r) `shouldBe` [(hours 1, at 9)]
+      runsAt 7 (prune params (hours 2.9) r) `shouldBe` [(hours 1, hashAt 9)]
       runsAt 7 (prune params (hours 3) r) `shouldBe` []
 
     it "gives the oldest batch first" $ do
-      let r = received (hours 2) 5 (at 12) (received (hours 1) 5 (at 9) noneReceived)
+      let r = received (hours 2) (hashAt 4) 5 (at 12) (received (hours 1) (hashAt 4) 5 (at 9) noneReceived)
       map fst (runsAt 7 r) `shouldBe` [hours 1, hours 2]
+
+    -- the headers of the first batch take the later time: final later
+    it "joins a batch that continues the last within a second, at the later time" $ do
+      let later = addUTCTime 0.5 (hours 1)
+          r = received later (hashAt 9) 10 (at 12) (received (hours 1) (hashAt 4) 5 (at 9) noneReceived)
+      runsAt 7 r `shouldBe` [(later, hashAt 12)]
+      runsAt 11 r `shouldBe` [(later, hashAt 12)]
+
+    it "keeps apart a batch that comes a second after the first of the last" $ do
+      let next = addUTCTime 0.6
+          r0 = received (hours 1) (hashAt 4) 5 (at 9) noneReceived
+          r1 = received (next (hours 1)) (hashAt 9) 10 (at 11) r0
+          r2 = received (next (next (hours 1))) (hashAt 11) 12 (at 13) r1
+      runsAt 7 r2 `shouldBe` [(next (hours 1), hashAt 11)]
+      runsAt 12 r2 `shouldBe` [(next (next (hours 1)), hashAt 13)]
+
+    it "keeps apart a batch that does not continue the last" $ do
+      let r = received (hours 1) (hashAt 5) 6 (at 12) (received (hours 1) (hashAt 4) 5 (at 9) noneReceived)
+      runsAt 7 r `shouldBe` [(hours 1, hashAt 9), (hours 1, hashAt 12)]
 
 -- | Times of reception for some heights of 'nodes', a time now, a height of
 -- the final block, and a height of the tip.

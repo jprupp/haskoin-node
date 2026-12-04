@@ -87,6 +87,7 @@ module Haskoin.Node.Chain.Sync
     lastActivity,
     isSynced,
     maxTipAge,
+    evaluatedSync,
   )
 where
 
@@ -121,6 +122,15 @@ data SyncState p = SyncState
     asked :: ![(p, UTCTime)]
   }
   deriving stock (Eq, Show)
+
+-- | Unit, once the lists of the state are evaluated, spine and entries. The
+-- chain writes the state at every message and tick of the sync, and keeps
+-- it for as long as it runs: a list updated lazily held every state before
+-- it.
+evaluatedSync :: SyncState p -> ()
+evaluatedSync s =
+  foldr (\(_, st) acc -> st `seq` acc) () s.peers
+    `seq` foldr (\(_, t) acc -> t `seq` acc) () s.asked
 
 -- | No peers, with the given time as the last activity.
 emptySync :: UTCTime -> SyncState p

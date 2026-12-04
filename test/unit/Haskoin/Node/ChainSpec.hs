@@ -226,6 +226,39 @@ heapSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
               growth `shouldSatisfy` (< 512 * 1024)
             [] -> expectationFailure "no sizes"
 
+-- | What the chain keeps of headers announced one at a time, as a store
+-- that catches up on the announcements of its node hears of them, does not
+-- grow with them: 5000 announcements, and the live heap after the last
+-- thousand is no larger than after the first. The chain kept a list of
+-- receivers that each message built lazily on the one before, and on
+-- Bitcoin Cash an entry of the arrivals of the finalization for each
+-- message, together some 500 bytes a block.
+announcedHeapSpec :: Spec
+announcedHeapSpec = forM_ [btcRegTest, bchRegTest] $ \net ->
+  describe ("header chain on " <> net.name) $
+    it "keeps no heap for headers announced one at a time" $ withChainTest net 600 $ \ct -> do
+      t0 <- subtract 40000 <$> nowTimestamp
+      fp <- connectPeer ct "a"
+      let live = performMajorGC >> ((.gc.gcdetails_live_bytes) <$> getRTSStats)
+          -- the events, which the test does not read otherwise
+          drain = timeout 1000 (receive ct.events) >>= maybe (return ()) (const drain)
+          announce ((parent, t), acc) i = case mkHeaders net 0 parent t 1 of
+            [h] -> do
+              sendHeaders ct fp [h]
+              acc' <-
+                if i `mod` 1000 == 0
+                  then do
+                    _ <- waitHeight ct (fromIntegral i)
+                    drain
+                    (\x -> acc <> [x]) <$> live
+                  else return acc
+              return ((h, t + 1), acc')
+            _ -> error "announce: not one header"
+      (_, sizes) <- foldM announce ((net.genesisHeader, t0), []) [1 :: Int .. 5000]
+      case sizes of
+        first : rest -> (toInteger (maximum rest) - toInteger first) `shouldSatisfy` (< 256 * 1024)
+        [] -> expectationFailure "no sizes"
+
 -- | The header with the first nonce for which its hash is above its target.
 -- Only its proof of work is wrong: its bits, time and parent are those of a
 -- valid header.
@@ -250,6 +283,7 @@ spec :: Spec
 spec = do
   chainSpec
   heapSpec
+  announcedHeapSpec
   referenceSpec
   costSpec
   tipCostSpec

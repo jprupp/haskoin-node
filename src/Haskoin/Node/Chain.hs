@@ -419,7 +419,9 @@ chainMessage ch = \case
     logDebug ch.config.logger ("Disconnected peer " <> p.label)
     releaseIfSyncing ch p
     update ch (peerDisconnected p)
-    atomically . modifyTVar' ch.state $ \s -> s {receivers = filter ((/= p) . fst) s.receivers}
+    atomically . modifyTVar' ch.state $ \s ->
+      let rs = filter ((/= p) . fst) s.receivers
+       in foldr seq () rs `seq` s {receivers = rs}
     syncNext ch
   ChainHeaders p hs -> whenConnected ch p (processHeaders ch p hs)
   ChainBlocksAnnounced p bhs -> whenConnected ch p (processAnnouncement ch p bhs)
@@ -644,7 +646,8 @@ arrived ch hs = forM_ (F.finalizationParams ch.config.net) $ \params -> do
           -- the node of the last header is stored by the import; only its
           -- height and hash are read
           atomically . modifyTVar' ch.state $ \s ->
-            s {arrivals = F.received now (par.height + 1) lastNode (F.prune params now s.arrivals)}
+            let kept = F.prune params now s.arrivals
+             in s {arrivals = F.received now (headerHash par.header) (par.height + 1) lastNode kept}
     _ -> return ()
 
 -- | A peer announced blocks in an inventory message. If any is unknown, ask
@@ -823,7 +826,9 @@ releaseIfSyncing ch p = do
 
 -- | Apply a transition to the sync state.
 update :: Chain -> (SyncState Peer -> SyncState Peer) -> IO ()
-update ch f = atomically . modifyTVar' ch.state $ \s -> s {sync = f s.sync}
+update ch f = atomically . modifyTVar' ch.state $ \s ->
+  let y = f s.sync
+   in evaluatedSync y `seq` s {sync = y}
 
 getStatus :: Chain -> Peer -> IO (Maybe PeerStatus)
 getStatus ch p = peerStatus p . (.sync) <$> readTVarIO ch.state
@@ -965,9 +970,14 @@ withClock to mbox go =
 getReceiver :: Chain -> Peer -> IO Receiver
 getReceiver ch p = maybe newReceiver id . lookup p . (.receivers) <$> readTVarIO ch.state
 
+-- | Keep what the chain knows of a peer. The list is written evaluated,
+-- spine and entries: each message of headers writes it, and a lazy filter
+-- held every list before it, with the receivers and the messages that they
+-- came from, some 480 bytes an announced block.
 setReceiver :: Chain -> Peer -> Receiver -> IO ()
 setReceiver ch p r = atomically . modifyTVar' ch.state $ \s ->
-  s {receivers = (p, r) : filter ((/= p) . fst) s.receivers}
+  let rs = (p, r) : filter ((/= p) . fst) s.receivers
+   in r `seq` foldr (\(_, x) acc -> x `seq` acc) () rs `seq` s {receivers = rs}
 
 -- | Whether a stored header is marked, or descends from a marked block.
 markedUnder :: Chain -> [BlockNode] -> BlockNode -> IO Bool
@@ -1090,7 +1100,7 @@ newTip ch h =
         let arrivals = F.prune params now st.arrivals
             receivedAt c = do
               ts <- forM (F.runsAt c.height arrivals) $ \(t, to) ->
-                chainGetBlock ch (headerHash to.header) >>= \case
+                chainGetBlock ch to >>= \case
                   Just top -> do
                     a <- chainGetAncestor ch c.height top
                     return [t | a == Just c]

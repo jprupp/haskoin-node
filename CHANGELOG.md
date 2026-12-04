@@ -383,15 +383,20 @@ directly.
   `-Wunused-packages` warned of.
 
 ### Fixed
-- **The chain held some 330 bytes of every header that it took on Bitcoin
-  Cash, for as long as it ran.** The record of when headers arrived, for the
-  finalization of Bitcoin Cash Node, was written unevaluated: each entry held
-  the whole message of headers that it came from, and each pruning the list
-  before it. The record is now kept evaluated, and the chain writes its
-  state with `modifyTVar'`. A store that synced 5000 headers kept 1.4 MB
-  of them; it keeps 66 kB. Specs bound the live heap of the chain over
-  20,000 headers and of eight connections over 100,000 idle steps; the test
-  suite runs with `+RTS -T` to read it.
+- **The chain kept some of every header that it took, for as long as it
+  ran.** Three records of the chain were written unevaluated, each holding
+  the one before: the arrivals of the finalization of Bitcoin Cash Node
+  (each entry held the whole message of headers that it came from, some 330
+  bytes a header), the list of what it knows of each peer (written at every
+  message of headers, some 450 bytes an announced block, on both chains),
+  and the state of the headers sync. They are now kept evaluated, and the
+  chain writes its state with `modifyTVar'`. The arrivals also join a batch
+  that continues the last within a second of it, at the later time: a store
+  that hears of blocks one at a time kept an entry of a few hundred bytes
+  for each for two hours, and a header is now final up to a second later at
+  most. Specs bound the live heap of the chain over 20,000 headers, 2000 a
+  message, and over 5000 announced one at a time, and of eight connections
+  over 100,000 idle steps; the test suite runs with `+RTS -T` to read it.
 - **The block download of a connection that a peer opened fetched nothing
   on Bitcoin, and one block on Bitcoin Cash.** The protocol machine of such
   a connection takes the blocks of its peer, and walked the ancestors of

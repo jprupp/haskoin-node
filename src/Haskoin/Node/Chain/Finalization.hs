@@ -34,8 +34,9 @@
 --
 -- Bitcoin Cash Node keeps the time each header was received in memory, and
 -- takes 0 for one loaded from disk. Here the times are kept for each batch
--- of headers, as runs (@Received@), and only for two hours: a header older
--- than that is final as one loaded from disk is.
+-- of headers, as runs (@Received@), those that come within a second joined,
+-- and only for two hours: a header older than that is final as one loaded
+-- from disk is.
 module Haskoin.Node.Chain.Finalization
   ( FinalizationParams (..),
     finalizationParams,
@@ -52,8 +53,8 @@ module Haskoin.Node.Chain.Finalization
 where
 
 import Data.Text (Text)
-import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime)
-import Haskoin (BlockHeight, BlockNode (..), ChainFamily (..), Network (..))
+import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime)
+import Haskoin (BlockHash, BlockHeight, BlockNode (..), ChainFamily (..), Network (..), headerHash)
 
 -- | The settings of the finalization, by their defaults in Bitcoin Cash Node
 -- 29.2.0 (@src\/validation.h@).
@@ -74,33 +75,65 @@ finalizationParams net = case net.chain of
   Bitcoin -> Nothing
 
 -- | When the headers of the last two hours were received: for each batch,
--- the time, the height of its first new header and the node of its last.
--- Kept evaluated, spine and entries ('received', 'prune'): the chain keeps
--- it for hours, and a lazy entry held the whole message of headers that it
--- was built from, and a lazy list each list that it was pruned from, some
--- 330 bytes a header that never went.
-newtype Received = Received [(UTCTime, BlockHeight, BlockNode)]
+-- the time, the heights of its first new header and of its last, and the
+-- hash of its last. Kept evaluated, spine and entries ('received',
+-- 'prune'): the chain keeps it for hours, and a lazy entry held the whole
+-- message of headers that it was built from, and a lazy list each list that
+-- it was pruned from, some 330 bytes a header that never went.
+--
+-- A batch that continues the last one and comes within a second of the
+-- first batch of its entry joins that entry, which takes the time of the
+-- later batch: a node that is told of blocks one at a time, as a store that
+-- catches up on announcements is, keeps one entry for a second of them and
+-- not one for each block, a few hundred bytes each for two hours. The time
+-- of a header is then up to a second later than it was received, and the
+-- header is final up to a second later: the cautious side.
+newtype Received = Received [Arrival]
+
+-- | A batch of headers, or batches that came within a second, one after the
+-- other ('Received').
+data Arrival = Arrival
+  { -- | when the first batch of the entry came: no later batch joins it
+    -- after a second
+    since :: !UTCTime,
+    -- | when the last batch came, the time of every header of the entry
+    at :: !UTCTime,
+    -- | the height of the first header
+    from :: !BlockHeight,
+    -- | the height and the hash of the last header
+    upTo :: !BlockHeight,
+    upToHash :: !BlockHash
+  }
 
 -- | No header received.
 noneReceived :: Received
 noneReceived = Received []
 
--- | New headers were received at a time, from a height up to a node.
-received :: UTCTime -> BlockHeight -> BlockNode -> Received -> Received
-received t from to (Received rs) = t `seq` from `seq` to `seq` Received ((t, from, to) : rs)
+-- | New headers were received at a time: the hash of the parent of the first
+-- new one, its height, and the node of the last.
+received :: UTCTime -> BlockHash -> BlockHeight -> BlockNode -> Received -> Received
+received t parent from to (Received rs) = case rs of
+  a : rest
+    | parent == a.upToHash,
+      from == a.upTo + 1,
+      t `diffUTCTime` a.since < 1 ->
+        put (a {at = t, upTo = to.height, upToHash = headerHash to.header}) rest
+  _ -> put (Arrival t t from to.height (headerHash to.header)) rs
+  where
+    put a rest = a `seq` Received (a : rest)
 
 -- | Forget the batches older than the delay: their headers are final as
 -- those loaded from disk are.
 prune :: FinalizationParams -> UTCTime -> Received -> Received
 prune p now (Received rs) = foldr seq () kept `seq` Received kept
   where
-    kept = [r | r@(t, _, _) <- rs, p.finalizationDelay `addUTCTime` t > now]
+    kept = [r | r <- rs, p.finalizationDelay `addUTCTime` r.at > now]
 
 -- | The batches whose heights cover a height, the oldest first: the header
--- at that height was received at the time of the first one whose last node
--- descends from it, which the caller checks in the store.
-runsAt :: BlockHeight -> Received -> [(UTCTime, BlockNode)]
-runsAt h (Received rs) = reverse [(t, to) | (t, from, to) <- rs, from <= h, h <= to.height]
+-- at that height was received at the time of the first one whose last
+-- header descends from it, which the caller checks in the store.
+runsAt :: BlockHeight -> Received -> [(UTCTime, BlockHash)]
+runsAt h (Received rs) = reverse [(r.at, r.upToHash) | r <- rs, r.from <= h, h <= r.upTo]
 
 -- | @FindBlockToFinalize@, with the clock given: the block to finalize, if
 -- any. The arguments: the time now, the time the chain started, the final
